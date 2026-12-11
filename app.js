@@ -1,5 +1,5 @@
 'use strict';
-const APP_VERSION = '1.1.0'; // manter igual ao version.json
+const APP_VERSION = '1.2.0'; // manter igual ao version.json
 /* ===== Dados (localStorage) ===== */
 const KEY = 'agendaClinica.v1';
 const DEF = {
@@ -282,6 +282,10 @@ function vConfig() {
     <div class="card"><h2>Mensagem de confirmação (WhatsApp)</h2>
     <p class="mut">Variáveis: {nome} {data} {dia} {hora} {tipo} {clinica}</p>
     <textarea data-act="cfg" data-k="msgConfirma" style="min-height:120px">${esc(s.msgConfirma)}</textarea></div>
+    <div class="card"><h2>Segurança</h2>${lockCfg() ? `
+    <label>Bloquear ao voltar para o app após</label><select data-act="lockMin">${[[0, 'Imediatamente'], [1, '1 minuto'], [5, '5 minutos'], [15, '15 minutos']].map(([m, t]) => `<option value="${m}" ${lockCfg().min === m ? 'selected' : ''}>${t}</option>`).join('')}</select>
+    <div class="row" style="margin-top:8px"><button class="b s" data-act="lockNow">🔒 Bloquear agora</button><button class="b s o" data-act="pinChange">Alterar PIN</button><button class="b s r" data-act="pinRemove">Remover PIN</button></div>`
+    : '<p class="mut" style="margin-bottom:8px">Sem PIN: qualquer pessoa com o celular desbloqueado abre os dados.</p><button class="b s" data-act="pinCreate">Definir PIN</button>'}</div>
     <div class="card"><h2>Aplicativo</h2><div class="row sp"><span>Versão <b>${APP_VERSION}</b></span>
     <button class="b s o" data-act="checkUpdate">Verificar atualização</button></div></div>
     <div class="card"><h2>Backup</h2><p class="mut" style="margin-bottom:8px">Os dados ficam só neste aparelho. Faça backup com frequência.</p>
@@ -326,6 +330,11 @@ const ACT = {
   cfg: el => { S.settings[el.dataset.k] = el.value; save(); $('#clinicName').textContent = S.settings.clinica; },
   editType: el => editType(el.dataset.id),
   delType: el => { if (S.appts.some(a => a.typeId === el.dataset.id)) return toast('Há consultas usando este tipo'); S.types = S.types.filter(t => t.id !== el.dataset.id); save(); dlg.close(); render(); },
+  lockNow: () => showLock('enter'),
+  lockMin: el => { const c = lockCfg(); c.min = +el.value; localStorage.setItem(LOCK_KEY, JSON.stringify(c)); toast('Salvo'); },
+  pinCreate: () => pinForm(false, true, 'Definir PIN', d => setPin(d.pin, 1)),
+  pinChange: () => pinForm(true, true, 'Alterar PIN', d => setPin(d.pin, lockCfg().min)),
+  pinRemove: () => pinForm(true, false, 'Remover PIN', () => localStorage.removeItem(LOCK_KEY)),
   checkUpdate: () => checkUpdate(true),
   applyUpdate: () => applyUpdate(),
   export: () => { const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([JSON.stringify(S)], { type: 'application/json' })); a.download = `backup-agenda-${today()}.json`; a.click(); },
@@ -334,6 +343,75 @@ const ACT = {
 document.addEventListener('click', e => { const el = e.target.closest('[data-act]'); if (!el || el.matches('input,textarea,select')) return; ACT[el.dataset.act]?.(el); });
 document.addEventListener('change', e => { const el = e.target.closest('[data-act]'); if (el && el.matches('input,textarea,select') && el.dataset.act !== 'search' && el.dataset.act !== 'cfg') ACT[el.dataset.act]?.(el); });
 document.addEventListener('input', e => { const el = e.target.closest('[data-act]'); if (el && (el.dataset.act === 'search' || el.dataset.act === 'cfg')) ACT[el.dataset.act](el); });
+
+/* ===== Bloqueio por PIN ===== */
+const LOCK_KEY = 'agendaClinica.lock', LOCK_SKIP = 'agendaClinica.lockSkip', LOCK_FAIL = 'agendaClinica.lockFail';
+const lockCfg = () => { try { return JSON.parse(localStorage.getItem(LOCK_KEY)); } catch { return null; } };
+async function hashPin(pin, salt) {
+  const b = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(salt + pin));
+  return [...new Uint8Array(b)].map(x => x.toString(16).padStart(2, '0')).join('');
+}
+async function setPin(pin, min) {
+  const salt = uid() + uid();
+  localStorage.setItem(LOCK_KEY, JSON.stringify({ salt, hash: await hashPin(pin, salt), min }));
+  localStorage.removeItem(LOCK_FAIL);
+}
+async function checkPin(pin) { const c = lockCfg(); return !!c && await hashPin(pin, c.salt) === c.hash; }
+const validPin = p => /^\d{4,8}$/.test(p);
+
+function showLock(mode) {
+  if (dlg.open) dlg.close();
+  const L = $('#lock'), create = mode === 'create';
+  L.hidden = false;
+  L.innerHTML = `<div class="lockbox"><img src="icon-192.png" width="72" height="72" alt="">
+    <h2>${create ? 'Crie um PIN de acesso' : esc(S.settings.clinica)}</h2>
+    <p class="mut">${create ? 'De 4 a 8 números. Protege os dados dos pacientes neste aparelho.' : 'Digite seu PIN para entrar'}</p>
+    <form id="lf"><input name="pin" type="password" inputmode="numeric" autocomplete="off" maxlength="8" placeholder="PIN" required>
+    ${create ? '<input name="pin2" type="password" inputmode="numeric" autocomplete="off" maxlength="8" placeholder="Repita o PIN" required style="margin-top:8px">' : ''}
+    <p id="lmsg" class="out" style="min-height:1.3em;margin:6px 0"></p>
+    <button class="b" style="width:100%">${create ? 'Salvar PIN' : 'Entrar'}</button></form>
+    ${create ? '<button class="b o" style="width:100%;margin-top:8px" id="lskip">Agora não</button>'
+             : '<button class="b o s" style="margin-top:12px" id="lforgot">Esqueci o PIN</button>'}</div>`;
+  const msg = t => $('#lmsg').textContent = t, f = $('#lf');
+  f.pin.focus();
+  f.onsubmit = async e => {
+    e.preventDefault();
+    const pin = f.pin.value;
+    if (create) {
+      if (!validPin(pin)) return msg('Use de 4 a 8 números');
+      if (pin !== f.pin2.value) return msg('Os PINs não são iguais');
+      await setPin(pin, 1); L.hidden = true; render(); toast('PIN criado'); return;
+    }
+    const fail = JSON.parse(localStorage.getItem(LOCK_FAIL) || '{"n":0,"until":0}');
+    if (Date.now() < fail.until) return msg(`Muitas tentativas. Aguarde ${Math.ceil((fail.until - Date.now()) / 1000)}s`);
+    if (await checkPin(pin)) { localStorage.removeItem(LOCK_FAIL); L.hidden = true; L.innerHTML = ''; render(); return; }
+    fail.n++; if (fail.n % 5 === 0) fail.until = Date.now() + 30000;
+    localStorage.setItem(LOCK_FAIL, JSON.stringify(fail)); f.pin.value = '';
+    msg(fail.until > Date.now() ? 'Muitas tentativas. Aguarde 30s' : 'PIN incorreto');
+  };
+  $('#lskip')?.addEventListener('click', () => { localStorage.setItem(LOCK_SKIP, '1'); L.hidden = true; L.innerHTML = ''; });
+  $('#lforgot')?.addEventListener('click', () => {
+    if (confirm('O PIN não pode ser recuperado. Para entrar de novo é preciso APAGAR todos os dados deste aparelho (pacientes, agenda e caixa). Só faça isso se tiver um backup para restaurar. Apagar tudo?')) { localStorage.clear(); location.reload(); }
+  });
+}
+let hiddenAt = 0;
+document.addEventListener('visibilitychange', () => {
+  const c = lockCfg(); if (!c) return;
+  if (document.hidden) hiddenAt = Date.now();
+  else if (hiddenAt && Date.now() - hiddenAt >= c.min * 60000 && $('#lock').hidden) showLock('enter');
+});
+function pinForm(withOld, withNew, title, then) {
+  modal(title, `${withOld ? '<label>PIN atual</label><input name="old" type="password" inputmode="numeric" maxlength="8" required>' : ''}
+    ${withNew ? '<label>Novo PIN (4 a 8 números)</label><input name="pin" type="password" inputmode="numeric" maxlength="8" required><label>Repita o novo PIN</label><input name="pin2" type="password" inputmode="numeric" maxlength="8" required>' : ''}`, d => {
+    (async () => {
+      if (withOld && !await checkPin(d.old)) return toast('PIN atual incorreto');
+      if (withNew && !validPin(d.pin)) return toast('Use de 4 a 8 números');
+      if (withNew && d.pin !== d.pin2) return toast('Os PINs não são iguais');
+      await then(d); dlg.close(); render();
+    })();
+    return false;
+  }, 'Confirmar');
+}
 
 /* ===== Atualização do app ===== */
 async function checkUpdate(manual) {
@@ -357,4 +435,5 @@ checkUpdate();
 document.addEventListener('visibilitychange', () => { if (!document.hidden) checkUpdate(); });
 
 render();
+if (lockCfg()) showLock('enter'); else if (!localStorage.getItem(LOCK_SKIP)) showLock('create');
 if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
