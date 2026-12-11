@@ -1,5 +1,5 @@
 'use strict';
-const APP_VERSION = '1.2.0'; // manter igual ao version.json
+const APP_VERSION = '1.3.0'; // manter igual ao version.json
 /* ===== Dados (localStorage) ===== */
 const KEY = 'agendaClinica.v1';
 const DEF = {
@@ -413,6 +413,92 @@ function pinForm(withOld, withNew, title, then) {
   }, 'Confirmar');
 }
 
+/* ===== Licença (e-mail + código, validada no servidor) ===== */
+const API = 'https://app-agenda.rafpi.com.br/api.php';
+const LIC_KEY = 'agendaClinica.license', SUP_KEY = 'agendaClinica.suporte', LIC_GRACE_DIAS = 30;
+const getLic = () => { try { return JSON.parse(localStorage.getItem(LIC_KEY)); } catch { return null; } };
+async function api(action, body) {
+  const r = await fetch(`${API}?a=${action}`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+  const j = await r.json().catch(() => ({}));
+  if (r.status >= 500) throw new Error('server');
+  if (j.suporte !== undefined) localStorage.setItem(SUP_KEY, j.suporte || '');
+  return j;
+}
+const supHtml = () => { const s = localStorage.getItem(SUP_KEY); return s ? `Dúvidas ou problemas? Escreva para <a href="mailto:${esc(s)}">${esc(s)}</a>` : 'Dúvidas ou problemas? Entre em contato com o suporte.'; };
+
+// Tela de bloqueio com mensagem e "Tentar novamente" (acesso inativo ou sem conferência há muito tempo)
+function showBlocked(titulo, texto) {
+  if (dlg.open) dlg.close();
+  const L = $('#lock'); L.hidden = false;
+  L.innerHTML = `<div class="lockbox"><img src="icon-192.png" width="72" height="72" alt=""><h2>${esc(titulo)}</h2>
+    <p style="margin:8px 0">${esc(texto)}</p><p class="mut" style="margin-bottom:14px">${supHtml()}</p>
+    <button class="b" style="width:100%" id="lretry">Tentar novamente</button>
+    <button class="b o s" style="margin-top:10px" id="lother">Entrar com outro e-mail</button><p id="lmsg" class="out" style="margin-top:8px"></p></div>`;
+  $('#lretry').onclick = async () => { $('#lmsg').textContent = 'Verificando…'; const ok = await verifyLicense(true); if (ok === false) $('#lmsg').textContent = 'Acesso ainda não liberado.'; else if (ok === null) $('#lmsg').textContent = 'Sem conexão com a internet.'; };
+  $('#lother').onclick = () => { localStorage.removeItem(LIC_KEY); showLicense(boot); };
+}
+
+function showLicense(done, aviso = '') {
+  if (dlg.open) dlg.close();
+  const L = $('#lock'); L.hidden = false;
+  L.innerHTML = `<div class="lockbox"><img src="icon-192.png" width="72" height="72" alt="">
+    <h2>Acesso ao app</h2><p class="mut" id="lstep">${esc(aviso) || 'Digite o e-mail cadastrado. Enviaremos um código de 6 dígitos.'}</p>
+    <form id="lf"><input name="email" type="email" autocomplete="email" placeholder="seu@email.com" required style="font-size:1rem;letter-spacing:0">
+    <input name="code" inputmode="numeric" maxlength="6" placeholder="Código" autocomplete="one-time-code" hidden>
+    <p id="lmsg" class="out" style="min-height:1.3em;margin:6px 0"></p>
+    <button class="b" style="width:100%" id="lbtn">Enviar código</button></form>
+    <button class="b o s" style="margin-top:10px" id="lback" hidden>Trocar e-mail</button>
+    <p class="mut" id="lsup" style="margin-top:14px;font-size:.8rem">${supHtml()}</p></div>`;
+  const f = $('#lf'), msg = t => $('#lmsg').textContent = t, btn = $('#lbtn');
+  let step = 'email';
+  $('#lback').onclick = () => { step = 'email'; f.code.hidden = true; f.code.required = false; f.email.hidden = false; btn.textContent = 'Enviar código'; $('#lback').hidden = true; msg(''); };
+  f.onsubmit = async e => {
+    e.preventDefault(); msg(''); btn.disabled = true;
+    try {
+      if (step === 'email') {
+        const r = await api('request_code', { email: f.email.value });
+        if (!r.ok) return msg(r.erro || 'Não foi possível enviar o código');
+        $('#lsup').innerHTML = supHtml();
+        step = 'code'; f.email.hidden = true; f.code.hidden = false; f.code.required = true; f.code.focus();
+        btn.textContent = 'Entrar'; $('#lback').hidden = false;
+        $('#lstep').textContent = `Se ${f.email.value} estiver liberado, o código chegou por e-mail (veja também o spam).`;
+      } else {
+        const r = await api('verify_code', { email: f.email.value, code: f.code.value });
+        if (!r.ok) return msg(r.erro || 'Código inválido');
+        localStorage.setItem(LIC_KEY, JSON.stringify({ token: r.token, email: f.email.value.trim().toLowerCase(), until: r.until, checkedAt: Date.now() }));
+        L.hidden = true; L.innerHTML = ''; toast('Acesso liberado'); done();
+      }
+    } catch { msg('Sem conexão com o servidor. Verifique a internet e tente de novo.'); }
+    finally { btn.disabled = false; }
+  };
+}
+
+// Retorna true (liberado), false (bloqueado) ou null (sem internet)
+let licChecking = false;
+async function verifyLicense(manual) {
+  const l = getLic(); if (!l || licChecking) return true;
+  licChecking = true;
+  try {
+    const r = await api('check', { token: l.token });
+    if (r.ok && r.valid) {
+      localStorage.setItem(LIC_KEY, JSON.stringify({ ...l, until: r.until, checkedAt: Date.now() }));
+      if (manual) { $('#lock').hidden = true; $('#lock').innerHTML = ''; boot(); }
+      return true;
+    }
+    if (r.ok && r.valid === false) {
+      if (r.motivo === 'sessao') { localStorage.removeItem(LIC_KEY); showLicense(boot, 'Entre novamente para continuar.'); }
+      else showBlocked('Acesso não está ativo', 'Seu acesso expirou ou foi bloqueado. Entre em contato com o suporte por e-mail para regularizar.');
+      return false;
+    }
+    return true;
+  } catch {
+    // Sem internet: mantém o uso por até 30 dias desde a última confirmação
+    if (Date.now() - l.checkedAt > LIC_GRACE_DIAS * 86400000) showBlocked('Confirme seu acesso', 'Faz mais de 30 dias que o acesso não é confirmado. Conecte-se à internet e toque em "Tentar novamente".');
+    return null;
+  } finally { licChecking = false; }
+}
+document.addEventListener('visibilitychange', () => { const l = getLic(); if (!document.hidden && l && Date.now() - l.checkedAt > 600000) verifyLicense(); });
+
 /* ===== Atualização do app ===== */
 async function checkUpdate(manual) {
   try {
@@ -435,5 +521,6 @@ checkUpdate();
 document.addEventListener('visibilitychange', () => { if (!document.hidden) checkUpdate(); });
 
 render();
-if (lockCfg()) showLock('enter'); else if (!localStorage.getItem(LOCK_SKIP)) showLock('create');
+function boot() { if (lockCfg()) showLock('enter'); else if (!localStorage.getItem(LOCK_SKIP)) showLock('create'); }
+if (!getLic()) showLicense(boot); else { boot(); verifyLicense(); }
 if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
