@@ -1,5 +1,5 @@
 'use strict';
-const APP_VERSION = '1.3.0'; // manter igual ao version.json
+const APP_VERSION = '1.4.0'; // manter igual ao version.json
 /* ===== Dados (localStorage) ===== */
 const KEY = 'agendaClinica.v1';
 const DEF = {
@@ -413,7 +413,7 @@ function pinForm(withOld, withNew, title, then) {
   }, 'Confirmar');
 }
 
-/* ===== Licença (e-mail + código, validada no servidor) ===== */
+/* ===== Licença (e-mail liberado no servidor + senha) ===== */
 const API = 'https://app-agenda.rafpi.com.br/api.php';
 const LIC_KEY = 'agendaClinica.license', SUP_KEY = 'agendaClinica.suporte', LIC_GRACE_DIAS = 30;
 const getLic = () => { try { return JSON.parse(localStorage.getItem(LIC_KEY)); } catch { return null; } };
@@ -442,29 +442,34 @@ function showLicense(done, aviso = '') {
   if (dlg.open) dlg.close();
   const L = $('#lock'); L.hidden = false;
   L.innerHTML = `<div class="lockbox"><img src="icon-192.png" width="72" height="72" alt="">
-    <h2>Acesso ao app</h2><p class="mut" id="lstep">${esc(aviso) || 'Digite o e-mail cadastrado. Enviaremos um código de 6 dígitos.'}</p>
-    <form id="lf"><input name="email" type="email" autocomplete="email" placeholder="seu@email.com" required style="font-size:1rem;letter-spacing:0">
-    <input name="code" inputmode="numeric" maxlength="6" placeholder="Código" autocomplete="one-time-code" hidden>
+    <h2>Acesso ao app</h2><p class="mut" id="lstep">${esc(aviso) || 'Digite o e-mail cadastrado para entrar.'}</p>
+    <form id="lf"><input name="email" type="email" autocomplete="username" placeholder="seu@email.com" required style="font-size:1rem;letter-spacing:0">
+    <input name="senha" type="password" autocomplete="current-password" placeholder="Senha" hidden style="font-size:1rem;letter-spacing:0;margin-top:8px">
+    <input name="senha2" type="password" autocomplete="new-password" placeholder="Repita a senha" hidden style="font-size:1rem;letter-spacing:0;margin-top:8px">
     <p id="lmsg" class="out" style="min-height:1.3em;margin:6px 0"></p>
-    <button class="b" style="width:100%" id="lbtn">Enviar código</button></form>
+    <button class="b" style="width:100%" id="lbtn">Continuar</button></form>
     <button class="b o s" style="margin-top:10px" id="lback" hidden>Trocar e-mail</button>
     <p class="mut" id="lsup" style="margin-top:14px;font-size:.8rem">${supHtml()}</p></div>`;
-  const f = $('#lf'), msg = t => $('#lmsg').textContent = t, btn = $('#lbtn');
+  const f = $('#lf'), msg = t => $('#lmsg').innerHTML = t, btn = $('#lbtn');
   let step = 'email';
-  $('#lback').onclick = () => { step = 'email'; f.code.hidden = true; f.code.required = false; f.email.hidden = false; btn.textContent = 'Enviar código'; $('#lback').hidden = true; msg(''); };
+  const show = (...n) => { for (const k of ['senha', 'senha2']) { f[k].hidden = !n.includes(k); f[k].required = n.includes(k); } };
+  $('#lback').onclick = () => { step = 'email'; show(); f.email.hidden = false; f.email.readOnly = false; btn.textContent = 'Continuar'; $('#lback').hidden = true; msg(''); $('#lstep').textContent = 'Digite o e-mail cadastrado para entrar.'; };
   f.onsubmit = async e => {
     e.preventDefault(); msg(''); btn.disabled = true;
     try {
       if (step === 'email') {
-        const r = await api('request_code', { email: f.email.value });
-        if (!r.ok) return msg(r.erro || 'Não foi possível enviar o código');
-        $('#lsup').innerHTML = supHtml();
-        step = 'code'; f.email.hidden = true; f.code.hidden = false; f.code.required = true; f.code.focus();
-        btn.textContent = 'Entrar'; $('#lback').hidden = false;
-        $('#lstep').textContent = `Se ${f.email.value} estiver liberado, o código chegou por e-mail (veja também o spam).`;
+        const r = await api('status', { email: f.email.value });
+        if (!r.ok) return msg(esc(r.erro || 'Não foi possível verificar o e-mail'));
+        if (r.estado === 'bloqueado') return msg(`E-mail não liberado ou acesso vencido.<br>Entre em contato com o suporte${r.suporte ? ' por e-mail: <a href="mailto:' + esc(r.suporte) + '">' + esc(r.suporte) + '</a>' : ''}.`), $('#lsup').innerHTML = supHtml();
+        f.email.readOnly = true; $('#lback').hidden = false; $('#lsup').innerHTML = supHtml();
+        if (r.estado === 'criar_senha') { step = 'register'; show('senha', 'senha2'); f.senha.autocomplete = 'new-password'; f.senha.placeholder = 'Crie uma senha (mín. 8 caracteres)'; btn.textContent = 'Criar senha e entrar'; $('#lstep').textContent = 'E-mail liberado! Crie sua senha de acesso.'; }
+        else { step = 'login'; show('senha'); btn.textContent = 'Entrar'; $('#lstep').textContent = 'Digite sua senha.'; }
+        f.senha.focus();
       } else {
-        const r = await api('verify_code', { email: f.email.value, code: f.code.value });
-        if (!r.ok) return msg(r.erro || 'Código inválido');
+        if (step === 'register' && f.senha.value !== f.senha2.value) return msg('As senhas não são iguais');
+        if (step === 'register' && f.senha.value.length < 8) return msg('A senha deve ter pelo menos 8 caracteres');
+        const r = await api(step, { email: f.email.value, senha: f.senha.value });
+        if (!r.ok) return msg(esc(r.erro || 'Não foi possível entrar'));
         localStorage.setItem(LIC_KEY, JSON.stringify({ token: r.token, email: f.email.value.trim().toLowerCase(), until: r.until, checkedAt: Date.now() }));
         L.hidden = true; L.innerHTML = ''; toast('Acesso liberado'); done();
       }
