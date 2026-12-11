@@ -46,5 +46,6 @@ dialog::backdrop{background:#0006}
 .grid2{display:grid;grid-template-columns:1fr 1fr;gap:8px}
 hr{border:0;border-top:1px solid var(--bd);margin:12px 0}
 .note{background:#f8fafc;border-radius:8px;padding:8px;margin-bottom:6px;font-size:.88rem;white-space:pre-wrap}
-#update{position:fixed;left:10px;right:10px;bottom:calc(70px + env(safe-area-inset-bottom));background:#1e293b;color:#fff;border-radius:10px;padding:10px 12px;display:flex;justify-content:space-between;align-items:center;gap:8px;z-index:15;font-size:.9rem}#update[hidden]{display:none}#update .b{background:#14b8a6;border-color:#14b8a6}
+#update{position:fixed;left:10px;right:10px;bottom:calc(70px + env(safe-area-inset-bottom));background:#1e293b;color:#fff;border-radius:10px;padding:10px 12px;display:flex;justify-content:space-between;align-items:center;gap:8px;z-index:200;font-size:.9rem}#update[hidden]{display:none}#update .b{background:#14b8a6;border-color:#14b8a6}
 #lock{position:fixed;inset:0;background:var(--bg);z-index:100;display:flex;align-items:center;justify-content:center;padding:20px}#lock[hidden]{display:none}.lockbox{width:min(340px,100%);text-align:center}.lockbox img{border-radius:16px;margin-bottom:10px}.lockbox input{text-align:center;font-size:1.3rem;letter-spacing:.3em}
+[hidden]{display:none!important}

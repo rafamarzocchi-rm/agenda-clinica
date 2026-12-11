@@ -1,5 +1,5 @@
 'use strict';
-const APP_VERSION = '1.4.0'; // manter igual ao version.json
+const APP_VERSION = '1.4.1'; // manter igual ao version.json
 /* ===== Dados (localStorage) ===== */
 const KEY = 'agendaClinica.v1';
 const DEF = {
