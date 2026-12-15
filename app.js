@@ -1,5 +1,5 @@
 'use strict';
-const APP_VERSION = '1.6.0'; // manter igual ao version.json
+const APP_VERSION = '1.7.0'; // manter igual ao version.json
 /* ===== Dados (localStorage) — cifrados com o PIN quando há PIN ===== */
 const KEY = 'agendaClinica.v1', ENC_KEY = 'agendaClinica.enc';
 const LOCK_KEY = 'agendaClinica.lock', LOCK_SKIP = 'agendaClinica.lockSkip', LOCK_FAIL = 'agendaClinica.lockFail';
@@ -35,13 +35,16 @@ const DEF = {
     clinica: 'Minha Clínica', slot: 30, inicio: '08:00', fim: '18:00',
     msgConfirma: 'Olá, {nome}! Aqui é da {clinica}. Passando para confirmar seu atendimento de {tipo} {dia}, {data}, às {hora}. Pode confirmar sua presença? Responda SIM para confirmar ou avise se precisar remarcar. 😊',
     msgPos: 'Olá, {nome}! Aqui é da {clinica}. Já faz {dias} dias desde seu atendimento de {tipo}, em {data}. Como você está se sentindo? Os sintomas ainda persistem ou já sumiram? Se precisar, é só responder por aqui. 😊',
-    msgSem: 'Olá, {nome}! Aqui é da {clinica}. Faz {dias} dias desde seu último atendimento, em {data}. Como você está? Está precisando de uma consulta ou de um retorno? Se quiser, verifico um horário para você. 😊'
+    msgSem: 'Olá, {nome}! Aqui é da {clinica}. Faz {dias} dias desde seu último atendimento, em {data}. Como você está? Está precisando de uma consulta ou de um retorno? Se quiser, verifico um horário para você. 😊',
+    msgAniv: 'Olá, {nome}! Aqui é da {clinica}. Hoje é um dia especial: feliz aniversário! Desejamos muita saúde e felicidade para você. 🎂',
+    msgEspera: 'Olá, {nome}! Aqui é da {clinica}. Abriu um horário {dia}, {data}, às {hora}. Você ainda tem interesse em ser atendido? Responda por aqui para confirmarmos. 😊',
+    backupDias: 7, lastBackup: ''
   },
   patients: [], types: [
     { id: 't1', nome: 'Consulta', duracao: 30, preco: 200, retornoDias: 30, posDias: [3, 10], semDias: 30 },
     { id: 't2', nome: 'Retorno', duracao: 20, preco: 0, retornoDias: 0 },
     { id: 't3', nome: 'Revisão', duracao: 20, preco: 100, retornoDias: 0 }
-  ], appts: [], cash: []
+  ], appts: [], cash: [], convenios: [], blocks: [], wait: [], packs: []
 };
 const OLD_CONF = "Olá, {nome}! Aqui é da {clinica}. Passando para confirmar sua consulta ({tipo}) {dia}, {data}, às {hora}. Pode confirmar sua presença? Responda SIM para confirmar ou avise se precisar remarcar. 😊";
 const normalize = d => { const o = { ...structuredClone(DEF), ...d, settings: { ...DEF.settings, ...d.settings } }; if (o.settings.msgConfirma === OLD_CONF) o.settings.msgConfirma = DEF.settings.msgConfirma; return o; };
@@ -78,6 +81,9 @@ const dow = s => DIAS[parse(s).getDay()];
 const toMin = t => { const [h, m] = t.split(':').map(Number); return h * 60 + m; };
 const patient = id => S.patients.find(p => p.id === id);
 const type = id => S.types.find(t => t.id === id);
+const conv = nome => S.convenios.find(c => c.nome.toLowerCase() === String(nome || '').trim().toLowerCase());
+const isConv = pid => { const n = (patient(pid)?.convenio || '').trim().toLowerCase(); return !!n && n !== 'particular'; };
+const priceFor = (pid, tid) => { const v = conv(patient(pid)?.convenio)?.precos?.[tid]; return v != null && v !== '' && Number.isFinite(+v) ? +v : (type(tid)?.preco || 0); };
 const STATUS = { agendada: 'Agendada', confirmada: 'Confirmada', atendida: 'Atendida', faltou: 'Faltou', cancelada: 'Cancelada' };
 const KIND = { consulta: 'Consulta', retorno: 'Retorno', revisao: 'Revisão' };
 const METHODS = ['Dinheiro', 'Pix', 'Cartão débito', 'Cartão crédito', 'Convênio', 'Outro'];
@@ -111,7 +117,7 @@ function modal(title, body, onSave, saveLabel = 'Salvar', extraFooter = '') {
     if (onSave(Object.fromEntries(new FormData(f)), f) !== false) { if (token === modalId) dlg.close(); render(); }
   };
 }
-dlg.addEventListener('click', e => { if (e.target.matches('[data-close]')) dlg.close(); });
+dlg.addEventListener('click', e => { if (e.target.matches('[data-close]')) { dlg.close(); render(); } });
 
 /* ===== Navegação ===== */
 let view = 'agenda', day = today(), confDay = addDays(today(), 1), confTab = 'conf', cashFrom = today(), cashTo = today(), q = '';
@@ -130,10 +136,11 @@ function render() {
 const dayAppts = d => S.appts.filter(a => a.date === d).sort((a, b) => a.time.localeCompare(b.time));
 function vAgenda() {
   const list = dayAppts(day), ativos = list.filter(a => a.status !== 'cancelada');
-  return `<div class="nav-d"><button class="b o s" data-act="dayGo" data-n="-1">‹</button>
+  return `${alertsHtml()}<div class="nav-d"><button class="b o s" data-act="dayGo" data-n="-1">‹</button>
     <input type="date" value="${day}" data-act="dayPick"><button class="b o s" data-act="dayGo" data-n="1">›</button>
     <button class="b s" data-act="dayGo" data-n="0">Hoje</button></div>
     <p class="mut" style="margin-bottom:8px">${dow(day)} · ${ativos.length} consulta(s)</p>
+    ${blocksOn(day).map(b => `<div class="card blk">🚫 ${b.t1 ? b.t1 + '–' + b.t2 : 'Dia todo'}${b.note ? ' · ' + esc(b.note) : ''}</div>`).join('')}
     ${list.length ? list.map(apptCard).join('') : '<div class="empty">Nenhuma consulta neste dia.<br>Toque no + para agendar.</div>'}
     <button class="fab" data-act="newAppt" title="Nova consulta">+</button>`;
 }
@@ -142,7 +149,7 @@ function apptCard(a) {
   return `<div class="card appt ${a.status}"><div class="row">
     <div class="time">${a.time}</div>
     <div class="grow"><div class="big">${esc(p?.nome || 'Paciente removido')}</div>
-      <div class="mut">${esc(t?.nome || '')} · ${KIND[a.kind]}${a.paid ? ' · 💵 pago' : ''}${a.notes ? ' · ' + esc(a.notes) : ''}</div></div>
+      <div class="mut">${esc(t?.nome || '')} · ${KIND[a.kind]}${a.paid ? ' · 💵 pago' : ''}${a.packId ? ' · 📦 pacote' : ''}${a.notes ? ' · ' + esc(a.notes) : ''}</div></div>
     <span class="badge ${a.status}">${STATUS[a.status]}</span></div>
     <div class="row" style="margin-top:8px">
     ${open ? `<button class="b s g" data-act="finish" data-id="${a.id}">✔ Atender</button>
@@ -175,10 +182,13 @@ function saveAppt(d, id) {
   if (!d.patientId) { toast('Selecione o paciente'); return false; }
   const c = conflict(d.date, d.time, d.typeId, id);
   if (c && !confirm(`Já existe consulta às ${c.time} (${patient(c.patientId)?.nome}). Agendar mesmo assim?`)) return false;
-  const price = type(d.typeId)?.preco || 0;
+  const bk = blockConflict(d.date, d.time, d.typeId);
+  if (bk && !confirm(`Horário bloqueado${bk.note ? ' (' + bk.note + ')' : ''}. Agendar mesmo assim?`)) return false;
+  const price = priceFor(d.patientId, d.typeId);
   if (id) Object.assign(S.appts.find(a => a.id === id), { ...d });
   else S.appts.push({ id: uid(), status: 'agendada', price, paid: false, ...d });
   if (id) { const a = S.appts.find(x => x.id === id); if (!a.paid && a.status !== 'atendida') a.price = price; }
+  if (!id) S.wait = S.wait.filter(w => w.patientId !== d.patientId);
   save(); day = d.date; toast('Consulta salva');
 }
 function newAppt(pre = {}) {
@@ -190,11 +200,15 @@ function newAppt(pre = {}) {
 function finish(id) {
   const a = S.appts.find(x => x.id === id), t = type(a.typeId), p = patient(a.patientId);
   const ret = t?.retornoDias ? addDays(a.date, t.retornoDias) : '';
+  const cv = isConv(a.patientId), pk = S.packs.find(k => k.patientId === a.patientId && k.used < k.total);
   modal(`Atender: ${esc(p?.nome)}`, `
-    <div class="grid2"><div><label>Valor (R$)</label><input type="number" step="0.01" min="0" name="price" value="${a.price ?? t?.preco ?? 0}"></div>
-    <div><label>Forma de pagamento</label><select name="method">${METHODS.map(m => `<option>${m}</option>`).join('')}</select></div></div>
-    <label class="ck"><input type="checkbox" name="pay" checked> Receber agora (lança no caixa)</label>
-    <label>Anotação do atendimento (prontuário)</label><textarea name="note"></textarea>
+    <div class="grid2"><div><label>Valor (R$)</label><input type="number" step="0.01" min="0" name="price" value="${priceFor(a.patientId, a.typeId)}"></div>
+    <div><label>Forma de pagamento</label><select name="method">${METHODS.map(m => `<option ${cv && m === 'Convênio' ? 'selected' : ''}>${m}</option>`).join('')}</select></div></div>
+    ${pk ? `<label class="ck"><input type="checkbox" name="usePack" checked> Descontar do pacote ${esc(pk.nome)} (restam ${pk.total - pk.used})</label>` : ''}
+    <label class="ck"><input type="checkbox" name="pay" ${cv ? '' : 'checked'}> Receber agora (lança no caixa)</label>
+    ${cv ? '<p class="mut">Paciente de convênio: se não receber agora, fica em “A receber” no Caixa até o convênio pagar.</p>' : ''}
+    <hr><h2>Prontuário</h2>${noteFields}
+    <label>Anotação do atendimento</label><textarea name="note"></textarea>
     <hr><h2>Próximos agendamentos</h2>
     <div class="grid2"><div><label>Retorno em</label><input type="date" name="retDate" value="${ret}"></div>
     <div><label>Hora</label><input type="time" name="retTime" value="${a.time}"></div></div>
@@ -202,16 +216,18 @@ function finish(id) {
     <div><label>Hora</label><input type="time" name="revTime" value="${a.time}"></div></div>
     <p class="mut">Deixe a data em branco para não agendar.</p>`, d => {
     a.status = 'atendida'; a.price = +d.price || 0;
-    if (d.pay && a.price > 0) addCash({ date: today(), desc: `${t?.nome || 'Consulta'} — ${p?.nome}`, amount: a.price, kind: 'in', method: d.method, apptId: a.id }), a.paid = true;
-    if (d.note?.trim()) (p.history ||= []).unshift({ date: a.date, text: d.note.trim() });
+    const usePack = !!(d.usePack && pk);
+    if (usePack) { pk.used++; a.packId = pk.id; a.price = 0; a.paid = true; }
+    else if (d.pay && a.price > 0) addCash({ date: today(), desc: `${t?.nome || 'Consulta'} — ${p?.nome}`, amount: a.price, kind: 'in', method: d.method, apptId: a.id }), a.paid = true;
+    const nt = mkNote(d, a.date); if (nt) (p.history ||= []).unshift(nt);
     const mk = (date, time, kind, tName) => {
       if (!date) return;
       const ty = S.types.find(x => x.nome.toLowerCase() === tName) || t;
       if (conflict(date, time, ty.id) && !confirm(`Horário ${fmtD(date)} ${time} já ocupado. Agendar mesmo assim?`)) return;
-      S.appts.push({ id: uid(), patientId: a.patientId, typeId: ty.id, date, time, kind, status: 'agendada', price: ty.preco, paid: false, notes: '' });
+      S.appts.push({ id: uid(), patientId: a.patientId, typeId: ty.id, date, time, kind, status: 'agendada', price: priceFor(a.patientId, ty.id), paid: false, notes: '' });
     };
     mk(d.retDate, d.retTime, 'retorno', 'retorno'); mk(d.revDate, d.revTime, 'revisao', 'revisão');
-    save(); toast('Atendimento finalizado');
+    save(); toast(usePack ? `Atendimento finalizado. Restam ${pk.total - pk.used} sessão(ões) no pacote.` : 'Atendimento finalizado');
   }, 'Finalizar');
 }
 function addCash(c) { S.cash.push({ id: uid(), ...c }); save(); }
@@ -239,10 +255,10 @@ function semList() {
   return out.sort((x, y) => y.dias - x.dias);
 }
 function vMensagens() {
-  const np = posList().length, ns = semList().length;
+  const np = posList().length, ns = semList().length, na = anivList().length;
   const tab = (k, t, n) => `<button class="b s ${confTab === k ? '' : 'o'}" data-act="mTab" data-t="${k}">${t}${n ? ` (${n})` : ''}</button>`;
-  return `<div class="row" style="margin-bottom:10px;flex-wrap:wrap">${tab('conf', 'Confirmação')}${tab('pos', 'Pós-consulta', np)}${tab('sem', 'Sem consulta', ns)}</div>`
-    + (confTab === 'pos' ? vPos() : confTab === 'sem' ? vSem() : vConfirmar());
+  return `<div class="row" style="margin-bottom:10px;flex-wrap:wrap">${tab('conf', 'Confirmação')}${tab('pos', 'Pós-consulta', np)}${tab('sem', 'Sem consulta', ns)}${tab('aniv', 'Aniversário', na)}</div>`
+    + (confTab === 'pos' ? vPos() : confTab === 'sem' ? vSem() : confTab === 'aniv' ? vAniv() : vConfirmar());
 }
 function vPos() {
   const l = posList();
@@ -299,6 +315,178 @@ function vConfirmar() {
       <button class="b s r" data-act="setSt" data-id="${a.id}" data-st="cancelada">Cancelou</button></div></div>`; }).join('')
       : '<div class="empty">Nada pendente de confirmação para este dia.</div>'}`;
 }
+/* ===== Aniversário, lista de espera, bloqueios, pacotes, relatório ===== */
+const fillP = (tpl, p) => tpl.replace(/\{nome\}/g, (p?.nome || '').split(' ')[0]).replace(/\{clinica\}/g, S.settings.clinica);
+const fillSlot = (tpl, p, date, time) => fillP(tpl, p).replace(/\{data\}/g, fmtD(date)).replace(/\{dia\}/g, dow(date)).replace(/\{hora\}/g, time);
+const endT = (t, m) => { const x = toMin(t) + m; return pad(Math.floor(x / 60) % 24) + ':' + pad(x % 60); };
+// Consultas que já passaram e ainda estão como agendada/confirmada (ninguém marcou atendida ou faltou)
+function pendentes() {
+  const n = new Date(), t0 = ymd(n), hm = pad(n.getHours()) + ':' + pad(n.getMinutes());
+  return S.appts.filter(a => ['agendada', 'confirmada'].includes(a.status) && (a.date < t0 || (a.date === t0 && endT(a.time, type(a.typeId)?.duracao || S.settings.slot) <= hm)))
+    .sort((x, y) => (x.date + x.time).localeCompare(y.date + y.time));
+}
+function backupDue() {
+  const d = +S.settings.backupDias, last = S.settings.lastBackup;
+  if (!d || (!S.patients.length && !S.appts.length)) return false;
+  return !last || daysBetween(last, today()) >= d;
+}
+function alertsHtml() {
+  const pe = pendentes(), w = S.wait.length;
+  const last = S.settings.lastBackup;
+  return (pe.length ? `<div class="alert"><span>⚠ ${pe.length} consulta(s) passada(s) sem marcar como atendida ou faltou.</span><button class="b s" data-act="goPend">Ver</button></div>` : '')
+    + (backupDue() ? `<div class="alert"><span>💾 ${last ? `Faz ${daysBetween(last, today())} dias do último backup.` : 'Você ainda não fez backup.'} Os dados ficam só neste aparelho.</span><button class="b s" data-act="export">Fazer backup</button></div>` : '')
+    + `<div class="row" style="margin-bottom:8px"><button class="b s o" data-act="waitOpen">⏳ Lista de espera${w ? ` (${w})` : ''}</button><button class="b s o" data-act="newBlock">🚫 Bloquear horário</button></div>`;
+}
+
+// Aniversário: no dia ou até 3 dias depois, uma vez por ano
+function anivList() {
+  const t0 = today(), y = +t0.slice(0, 4), out = [];
+  S.patients.forEach(p => { if (!p.nasc) return;
+    const [by, m, d] = p.nasc.split('-').map(Number), bd = ymd(new Date(y, m - 1, d));
+    if (bd <= t0 && bd >= addDays(t0, -3) && p.anivSent !== String(y)) out.push({ p, bd, age: y - by }); });
+  return out.sort((a, b) => a.bd.localeCompare(b.bd));
+}
+function vAniv() {
+  const l = anivList();
+  return `<p class="mut" style="margin-bottom:8px">Pacientes que fazem aniversário hoje (ou nos últimos 3 dias) e ainda não receberam a mensagem. Usa a data de nascimento do cadastro.</p>`
+    + (l.length ? l.map(({ p, bd, age }) => `<div class="card"><div class="big">${esc(p.nome)}</div>
+      <div class="mut">${age} anos · ${bd === today() ? 'hoje' : fmtD(bd)}<br>${esc(p.telefone || 'sem telefone')}</div>
+      <div class="row" style="margin-top:8px"><button class="b s g" data-act="waAniv" data-id="${p.id}">🎂 Enviar parabéns</button>
+      <button class="b s o" data-act="skipAniv" data-id="${p.id}">Dispensar</button></div></div>`).join('')
+      : '<div class="empty">Nenhum aniversário pendente.</div>');
+}
+function sendAniv(id, skip) {
+  const it = anivList().find(x => x.p.id === id); if (!it) return;
+  if (!skip) {
+    const url = waLink(it.p.telefone, fillP(S.settings.msgAniv, it.p));
+    if (!url) return toast('Paciente sem telefone cadastrado');
+    it.p.anivSent = today().slice(0, 4); save(); location.href = url; render();
+  } else { it.p.anivSent = today().slice(0, 4); save(); render(); }
+}
+
+// Lista de espera
+const curSlot = () => ({ date: $('#wDate')?.value || addDays(today(), 1), time: $('#wTime')?.value || S.settings.inicio });
+function waitModal(slot) {
+  const sl = slot || { date: addDays(today(), 1), time: S.settings.inicio };
+  modal('Lista de espera', `<p class="mut">Quando uma consulta for cancelada, o horário livre já vem preenchido aqui.</p>
+    <div class="grid2"><div><label>Horário livre: data</label><input type="date" id="wDate" value="${sl.date}"></div><div><label>Hora</label><input type="time" id="wTime" value="${sl.time}"></div></div>
+    ${S.wait.length ? S.wait.map(x => { const p = patient(x.patientId); return `<div class="card" style="margin-top:8px"><div class="big">${esc(p?.nome || 'Paciente removido')}</div>
+      <div class="mut">Na lista desde ${fmtD(x.since)}${x.pref ? ' · ' + esc(x.pref) : ''}<br>${esc(p?.telefone || 'sem telefone')}</div>
+      <div class="row" style="margin-top:8px"><button type="button" class="b s g" data-act="waitWA" data-id="${x.id}">💬 Oferecer horário</button>
+      <button type="button" class="b s" data-act="waitSched" data-id="${x.id}">Agendar</button><button type="button" class="b s r" data-act="waitDel" data-id="${x.id}">Remover</button></div></div>`; }).join('') : '<p class="mut" style="margin:10px 0">Ninguém na lista.</p>'}
+    <hr><h2>Adicionar à lista</h2><select id="wPat"><option value="">Paciente…</option>${patOpts()}</select>
+    <label>Preferência (dia/horário)</label><input id="wPref" maxlength="100" placeholder="Ex.: manhãs, terças">
+    <button type="button" class="b s" style="margin-top:8px" data-act="waitAdd">+ Adicionar</button>`, null);
+}
+function addWait(pid, pref) {
+  if (S.wait.some(w => w.patientId === pid)) return false;
+  S.wait.push({ id: uid(), patientId: pid, pref: (pref || '').trim().slice(0, 100), since: today() }); save(); return true;
+}
+const offerWait = a => { if (S.wait.length && a.date >= today()) setTimeout(() => waitModal({ date: a.date, time: a.time }), 250); };
+
+// Bloqueio de horários (folga, férias, feriado, almoço)
+const blocksOn = d => S.blocks.filter(b => b.from <= d && d <= b.to);
+function blockConflict(date, time, typeId) {
+  const s = toMin(time), e = s + (type(typeId)?.duracao || S.settings.slot);
+  return blocksOn(date).find(b => !b.t1 || (toMin(b.t1) < e && s < toMin(b.t2)));
+}
+function editBlock(id, pre = {}) {
+  const b = id ? S.blocks.find(x => x.id === id) : pre;
+  modal(id ? 'Editar bloqueio' : 'Bloquear horário', `<div class="grid2"><div><label>De</label><input type="date" name="from" required value="${b.from || day}"></div><div><label>Até</label><input type="date" name="to" required value="${b.to || b.from || day}"></div></div>
+    <div class="grid2"><div><label>Hora inicial</label><input type="time" name="t1" value="${b.t1 || ''}"></div><div><label>Hora final</label><input type="time" name="t2" value="${b.t2 || ''}"></div></div>
+    <p class="mut">Deixe as horas em branco para bloquear o dia todo. Vale para todos os dias do período (ex.: almoço de 12:00 às 13:00 durante o ano).</p>
+    <label>Motivo</label><input name="note" maxlength="100" value="${esc(b.note || '')}" placeholder="Ex.: férias, almoço, feriado">`, d => {
+    if (d.to < d.from) { toast('A data final é antes da inicial'); return false; }
+    if (!!d.t1 !== !!d.t2 || (d.t1 && d.t2 <= d.t1)) { toast('Informe hora inicial e final (final depois da inicial)'); return false; }
+    const v = { from: d.from, to: d.to, t1: d.t1 || '', t2: d.t2 || '', note: (d.note || '').slice(0, 100) };
+    if (id) Object.assign(b, v); else S.blocks.push({ id: uid(), ...v }); save(); day = d.from; toast('Bloqueio salvo');
+  }, 'Salvar', id ? `<button type="button" class="b r" data-act="delBlock" data-id="${id}">Excluir</button>` : '');
+}
+
+// Prontuário (sem anexos) e pacotes de sessões
+const noteHtml = n => `<div class="note"><b>${fmtD(n.date)}</b>${n.queixa ? `\n<b>Queixa:</b> ${esc(n.queixa)}` : ''}${n.diag ? `\n<b>Diagnóstico:</b> ${esc(n.diag)}` : ''}${n.presc ? `\n<b>Prescrição/conduta:</b> ${esc(n.presc)}` : ''}${n.text ? `\n${esc(n.text)}` : ''}</div>`;
+const noteFields = `<label>Queixa principal</label><textarea name="queixa" style="min-height:50px"></textarea>
+  <label>Diagnóstico / hipótese</label><textarea name="diag" style="min-height:50px"></textarea>
+  <label>Prescrição / conduta</label><textarea name="presc" style="min-height:60px"></textarea>`;
+function mkNote(d, date) {
+  const n = { date, text: (d.note || '').trim(), queixa: (d.queixa || '').trim(), diag: (d.diag || '').trim(), presc: (d.presc || '').trim() };
+  return n.text || n.queixa || n.diag || n.presc ? n : null;
+}
+function fullNote(id) {
+  modal('Registro completo', noteFields + `<label>Anotações</label><textarea name="note"></textarea>`, d => {
+    const n = mkNote(d, today()); if (!n) { toast('Preencha algum campo'); return false; }
+    (patient(id).history ||= []).unshift(n); save(); setTimeout(() => patientCard(id), 0);
+  });
+}
+const packsHtml = id => (S.packs.filter(k => k.patientId === id).map(k => `<div class="row sp" style="padding:4px 0;border-bottom:1px solid var(--bd)"><span>📦 ${esc(k.nome)} — <b>${k.used}/${k.total}</b> usadas${k.used >= k.total ? ' (encerrado)' : ` · restam ${k.total - k.used}`}</span><button type="button" class="b s r" data-act="delPack" data-id="${k.id}">✕</button></div>`).join('') || '<p class="mut">Nenhum pacote.</p>')
+  + `<button type="button" class="b s" style="margin-top:6px" data-act="newPack" data-id="${id}">+ Novo pacote</button>`;
+function newPack(id) {
+  const p = patient(id);
+  modal('Novo pacote de sessões', `<label>Nome do pacote</label><input name="nome" required maxlength="80" placeholder="Ex.: 10 sessões de fisioterapia">
+    <div class="grid2"><div><label>Nº de sessões</label><input type="number" name="total" min="1" max="999" required value="10"></div><div><label>Valor total (R$)</label><input type="number" step="0.01" min="0" name="valor" value="0"></div></div>
+    <label>Forma de pagamento</label><select name="method">${METHODS.map(m => `<option>${m}</option>`).join('')}</select>
+    <label class="ck"><input type="checkbox" name="pay" checked> Receber agora (lança no caixa)</label>
+    <p class="mut">Cada atendimento finalizado pode descontar uma sessão do pacote, sem cobrar de novo.</p>`, d => {
+    const total = Math.min(999, Math.max(1, Math.floor(+d.total) || 1)), valor = Math.max(0, +d.valor || 0), k = { id: uid(), patientId: id, nome: d.nome.slice(0, 80), total, used: 0, valor, date: today() };
+    S.packs.push(k);
+    if (d.pay && valor > 0) addCash({ date: today(), desc: `Pacote ${k.nome} — ${p.nome}`, amount: valor, kind: 'in', method: d.method, packId: k.id });
+    save(); toast('Pacote criado'); setTimeout(() => patientCard(id), 0);
+  });
+}
+
+// Convênios (valor por tipo de consulta) e o que falta receber
+function editConv(id) {
+  const c = id ? S.convenios.find(x => x.id === id) : { precos: {} };
+  modal(id ? 'Editar convênio' : 'Novo convênio', `<label>Nome do convênio</label><input name="nome" required maxlength="80" value="${esc(c.nome || '')}">
+    <p class="mut" style="margin-top:8px">Valor que o convênio paga por tipo de consulta. Em branco = usa o valor padrão do tipo.</p>
+    ${S.types.map(t => `<label>${esc(t.nome)} (padrão ${brl(t.preco)})</label><input type="number" step="0.01" min="0" name="p_${t.id}" value="${c.precos?.[t.id] ?? ''}">`).join('')}`, d => {
+    const precos = {}; S.types.forEach(t => { const v = d['p_' + t.id]; if (v !== '' && v != null && Number.isFinite(+v)) precos[t.id] = Math.max(0, +v); });
+    const v = { nome: d.nome.trim().slice(0, 80), precos };
+    if (S.convenios.some(x => x.id !== id && x.nome.toLowerCase() === v.nome.toLowerCase())) { toast('Já existe um convênio com esse nome'); return false; }
+    if (id) Object.assign(c, v); else S.convenios.push({ id: uid(), ...v }); save(); toast('Convênio salvo');
+  }, 'Salvar', id ? `<button type="button" class="b r" data-act="delConv" data-id="${id}">Excluir</button>` : '');
+}
+function convGroups() {
+  const g = {};
+  S.appts.filter(a => a.status === 'atendida' && !a.paid && a.price > 0 && isConv(a.patientId)).forEach(a => {
+    const raw = patient(a.patientId).convenio.trim(), nome = conv(raw)?.nome || raw, k = nome.toLowerCase(); (g[k] ||= { nome, l: [] }).l.push(a); });
+  return Object.values(g);
+}
+function recvConv(key) {
+  const g = convGroups().find(x => x.nome.toLowerCase() === key); if (!g) return;
+  const tot = g.l.reduce((s, a) => s + a.price, 0);
+  if (!confirm(`Registrar o recebimento de ${brl(tot)} do convênio ${g.nome} (${g.l.length} atendimento(s))?`)) return;
+  g.l.forEach(a => { a.paid = true; S.cash.push({ id: uid(), date: today(), desc: `${type(a.typeId)?.nome || 'Consulta'} — ${patient(a.patientId)?.nome}`, amount: a.price, kind: 'in', method: 'Convênio', apptId: a.id }); });
+  save(); render(); toast('Recebimento registrado');
+}
+
+// Relatório do caixa e planilha (CSV)
+const periodCash = () => S.cash.filter(c => c.date >= cashFrom && c.date <= cashTo).sort((a, b) => a.date.localeCompare(b.date));
+const cashType = c => { const a = S.appts.find(x => x.id === c.apptId); return a ? (type(a.typeId)?.nome || 'Consulta') : c.packId ? 'Pacotes' : 'Outros lançamentos'; };
+function report() {
+  const l = periodCash(), ins = l.filter(c => c.kind === 'in');
+  const sum = (arr, f) => { const o = {}; arr.forEach(c => { const k = f(c); o[k] = (o[k] || 0) + c.amount; }); return o; };
+  const rows = o => Object.entries(o).sort((a, b) => b[1] - a[1]).map(([k, v]) => `<div class="row sp" style="padding:3px 0"><span>${esc(k)}</span><b>${brl(v)}</b></div>`).join('') || '<p class="mut">Sem dados no período.</p>';
+  const months = {}; l.forEach(c => { (months[c.date.slice(0, 7)] ||= { in: 0, out: 0 })[c.kind] += c.amount; });
+  const mrows = Object.entries(months).sort().map(([m, v]) => `<div class="row sp" style="padding:3px 0"><span>${m.slice(5)}/${m.slice(0, 4)}</span><span class="mut">+${brl(v.in)} −${brl(v.out)}</span><b>${brl(v.in - v.out)}</b></div>`).join('') || '<p class="mut">Sem dados no período.</p>';
+  const att = S.appts.filter(a => a.status === 'atendida' && a.date >= cashFrom && a.date <= cashTo).length;
+  const rec = S.appts.filter(a => a.status === 'atendida' && !a.paid && a.price > 0), rp = rec.filter(a => !isConv(a.patientId)).reduce((s, a) => s + a.price, 0), rc = rec.filter(a => isConv(a.patientId)).reduce((s, a) => s + a.price, 0);
+  modal(`Relatório ${fmtD(cashFrom)} a ${fmtD(cashTo)}`, `<p class="mut">${att} atendimento(s) no período.</p>
+    <h2>Entradas por forma de pagamento</h2>${rows(sum(ins, c => c.method || 'Outro'))}
+    <h2>Entradas por tipo de consulta</h2>${rows(sum(ins, cashType))}
+    <h2>Por mês</h2>${mrows}
+    <h2>Ainda a receber (hoje)</h2><div class="row sp"><span>Particular</span><b>${brl(rp)}</b></div><div class="row sp"><span>Convênios</span><b>${brl(rc)}</b></div>`, null, 'Salvar',
+    `<button type="button" class="b s" data-act="csv">⬇ Planilha (CSV)</button>`);
+}
+function csv() {
+  const cell = v => { v = String(v ?? ''); if (/^[=+\-@\t\r]/.test(v)) v = "'" + v; return '"' + v.replace(/"/g, '""') + '"'; };
+  const val = n => n.toFixed(2).replace('.', ',');
+  const lines = [['Data', 'Descrição', 'Tipo', 'Forma', 'Entrada', 'Saída'].map(cell).join(';'),
+    ...periodCash().map(c => [fmtD(c.date), c.desc, cashType(c), c.method || '', c.kind === 'in' ? val(c.amount) : '', c.kind === 'out' ? val(c.amount) : ''].map(cell).join(';'))];
+  download(`caixa-${cashFrom}-a-${cashTo}.csv`, '﻿' + lines.join('\r\n'), 'text/csv;charset=utf-8');
+  toast('Planilha gerada. Tem nomes de pacientes: guarde com cuidado.');
+}
+
 function sendWA(id) {
   const a = S.appts.find(x => x.id === id), p = patient(a.patientId);
   const url = waLink(p?.telefone, fillMsg(S.settings.msgConfirma, a));
@@ -322,7 +510,7 @@ function editPatient(id, after) {
     <div class="grid2"><div><label>WhatsApp (com DDD)</label><input name="telefone" type="tel" inputmode="tel" value="${esc(p.telefone || '')}" placeholder="11999998888"></div>
     <div><label>Nascimento</label><input type="date" name="nasc" value="${p.nasc || ''}"></div></div>
     <div class="grid2"><div><label>CPF</label><input name="cpf" autocomplete="off" inputmode="numeric" value="${esc(p.cpf || '')}"></div>
-    <div><label>Convênio</label><input name="convenio" value="${esc(p.convenio || '')}" placeholder="Particular"></div></div>
+    <div><label>Convênio</label><input name="convenio" list="dl-conv" value="${esc(p.convenio || '')}" placeholder="Particular"><datalist id="dl-conv">${S.convenios.map(c => `<option value="${esc(c.nome)}">`).join('')}</datalist></div></div>
     <label>Endereço</label><input name="endereco" autocomplete="off" value="${esc(p.endereco || '')}">
     <label>Observações / alergias</label><textarea name="obs">${esc(p.obs || '')}</textarea>`, d => {
     if (id) Object.assign(p, d); else { const np = { id: uid(), history: [], ...d }; S.patients.push(np); id = np.id; }
@@ -340,10 +528,13 @@ function patientCard(id) {
     <div class="row"><button type="button" class="b s" data-act="apptFor" data-id="${id}">+ Agendar</button>
     <button type="button" class="b s o" data-act="editPatient" data-id="${id}">Editar</button>
     <button type="button" class="b s o" data-act="patientData" data-id="${id}">⬇ Baixar dados do paciente</button>
+    <button type="button" class="b s o" data-act="waitPat" data-id="${id}">⏳ Lista de espera</button>
     ${p.telefone ? `<a class="b s o" target="whatsapp_web" href="${waLink(p.telefone, '')}">💬 WhatsApp</a>` : ''}</div>
     <hr><h2>Anotações</h2>
     <div class="row"><input id="newNote" placeholder="Nova anotação…" class="grow"><button type="button" class="b s" data-act="addNote" data-id="${id}">Adicionar</button></div>
-    <div style="margin-top:8px">${(p.history || []).map(n => `<div class="note"><b>${fmtD(n.date)}</b>\n${esc(n.text)}</div>`).join('') || '<p class="mut">Nenhuma anotação.</p>'}</div>
+    <button type="button" class="b s o" style="margin-top:6px" data-act="fullNote" data-id="${id}">+ Registro completo (queixa, diagnóstico, prescrição)</button>
+    <div style="margin-top:8px">${(p.history || []).map(noteHtml).join('') || '<p class="mut">Nenhuma anotação.</p>'}</div>
+    <hr><h2>Pacotes de sessões</h2>${packsHtml(id)}
     <hr><h2>Histórico de consultas</h2>
     ${ap.map(a => `<div class="row sp" style="padding:4px 0;border-bottom:1px solid var(--bd)"><span>${fmtD(a.date)} ${a.time} · ${esc(type(a.typeId)?.nome || '')}</span><span class="badge ${a.status}">${STATUS[a.status]}</span></div>`).join('') || '<p class="mut">Sem consultas.</p>'}`, null);
 }
@@ -361,8 +552,11 @@ function vCaixa() {
     <button class="b s o" data-act="cashRange" data-f="${m0}" data-t="${today()}">Mês</button></div>
     <div class="stats"><div class="stat"><b class="in">${brl(ent)}</b><span>Entradas</span></div><div class="stat"><b class="out">${brl(sai)}</b><span>Saídas</span></div><div class="stat"><b>${brl(ent - sai)}</b><span>Saldo</span></div></div>
     ${Object.keys(byM).length ? `<p class="mut" style="margin-bottom:8px">${Object.entries(byM).map(([m, v]) => `${m}: ${brl(v)}`).join(' · ')}</p>` : ''}
-    ${receber.length ? `<div class="card"><h2>A receber (${receber.length})</h2>${receber.map(a => `<div class="row sp" style="padding:4px 0"><span>${fmtD(a.date)} · ${esc(patient(a.patientId)?.nome)}</span><button class="b s" data-act="receive" data-id="${a.id}">${brl(a.price)}</button></div>`).join('')}</div>` : ''}
-    <div class="row" style="margin-bottom:8px"><button class="b s g" data-act="newCash" data-k="in">+ Entrada</button><button class="b s r" data-act="newCash" data-k="out">− Saída</button></div>
+    ${(() => { const rp = receber.filter(a => !isConv(a.patientId)), gs = convGroups();
+      return (rp.length ? `<div class="card"><h2>A receber (${rp.length})</h2>${rp.map(a => `<div class="row sp" style="padding:4px 0"><span>${fmtD(a.date)} · ${esc(patient(a.patientId)?.nome)}</span><button class="b s" data-act="receive" data-id="${a.id}">${brl(a.price)}</button></div>`).join('')}</div>` : '')
+      + gs.map(g => `<div class="card"><h2>Convênio ${esc(g.nome)}: ${brl(g.l.reduce((s, a) => s + a.price, 0))}</h2>${g.l.map(a => `<div class="row sp" style="padding:3px 0"><span class="mut">${fmtD(a.date)} · ${esc(patient(a.patientId)?.nome)} · ${esc(type(a.typeId)?.nome || '')}</span><span>${brl(a.price)}</span></div>`).join('')}
+        <button class="b s" style="margin-top:6px" data-act="recvConv" data-c="${esc(g.nome.toLowerCase())}">Marcar tudo como recebido</button></div>`).join(''); })()}
+    <div class="row" style="margin-bottom:8px"><button class="b s g" data-act="newCash" data-k="in">+ Entrada</button><button class="b s r" data-act="newCash" data-k="out">− Saída</button><button class="b s o" data-act="report">📊 Relatório</button></div>
     ${list.length ? list.map(c => `<div class="card row sp"><div><div>${esc(c.desc)}</div><div class="mut">${fmtD(c.date)} · ${esc(c.method || '')}</div></div>
       <div class="row"><b class="${c.kind}">${c.kind === 'out' ? '−' : ''}${brl(c.amount)}</b><button class="b s o" data-act="delCash" data-id="${c.id}">✕</button></div></div>`).join('') : '<div class="empty">Sem lançamentos no período.</div>'}`;
 }
@@ -398,6 +592,18 @@ function vConfig() {
     <div class="card"><h2>Mensagem para paciente sem consulta</h2>
     <p class="mut">Variáveis: {nome} {data} {tipo} {clinica} {dias} (dias desde a última consulta). O prazo é definido em cada tipo de consulta.</p>
     <textarea data-act="cfg" data-k="msgSem" style="min-height:120px">${esc(s.msgSem)}</textarea></div>
+    <div class="card"><h2>Mensagem de aniversário</h2>
+    <p class="mut">Variáveis: {nome} {clinica}. Usa a data de nascimento do cadastro do paciente.</p>
+    <textarea data-act="cfg" data-k="msgAniv" style="min-height:100px">${esc(s.msgAniv)}</textarea></div>
+    <div class="card"><h2>Mensagem da lista de espera</h2>
+    <p class="mut">Variáveis: {nome} {data} {dia} {hora} {clinica}. Usada ao oferecer um horário livre.</p>
+    <textarea data-act="cfg" data-k="msgEspera" style="min-height:100px">${esc(s.msgEspera)}</textarea></div>
+    <div class="card"><h2>Convênios</h2>
+    ${S.convenios.map(c => `<div class="row sp" style="padding:6px 0;border-bottom:1px solid var(--bd)"><div><b>${esc(c.nome)}</b><div class="mut">${Object.keys(c.precos || {}).length ? 'valores próprios em ' + Object.keys(c.precos).length + ' tipo(s)' : 'usa o valor padrão'}</div></div><button class="b s o" data-act="editConv" data-id="${c.id}">Editar</button></div>`).join('') || '<p class="mut">Nenhum convênio cadastrado. No cadastro do paciente, o campo Convênio sugere os nomes daqui.</p>'}
+    <button class="b s" style="margin-top:8px" data-act="editConv">+ Novo convênio</button></div>
+    <div class="card"><h2>Bloqueios de horário</h2>
+    ${S.blocks.filter(b => b.to >= today()).sort((a, b) => a.from.localeCompare(b.from)).map(b => `<div class="row sp" style="padding:6px 0;border-bottom:1px solid var(--bd)"><div><b>${fmtD(b.from)}${b.to !== b.from ? ' a ' + fmtD(b.to) : ''}</b><div class="mut">${b.t1 ? b.t1 + '–' + b.t2 : 'Dia todo'}${b.note ? ' · ' + esc(b.note) : ''}</div></div><button class="b s o" data-act="editBlock" data-id="${b.id}">Editar</button></div>`).join('') || '<p class="mut">Nenhum bloqueio ativo.</p>'}
+    <button class="b s" style="margin-top:8px" data-act="newBlock">+ Novo bloqueio</button></div>
     <div class="card"><h2>Segurança</h2>${lockCfg() ? `
     <label>Bloquear ao voltar para o app após</label><select data-act="lockMin">${[[0, 'Imediatamente'], [1, '1 minuto'], [5, '5 minutos'], [15, '15 minutos']].map(([m, t]) => `<option value="${m}" ${lockCfg().min === m ? 'selected' : ''}>${t}</option>`).join('')}</select>
     <div class="row" style="margin-top:8px"><button class="b s" data-act="lockNow">🔒 Bloquear agora</button><button class="b s o" data-act="pinChange">Alterar PIN</button><button class="b s r" data-act="pinRemove">Remover PIN</button></div>
@@ -410,6 +616,8 @@ function vConfig() {
     <div class="card"><h2>Aplicativo</h2><div class="row sp"><span>Versão <b>${APP_VERSION}</b></span>
     <button class="b s o" data-act="checkUpdate">Verificar atualização</button></div></div>
     <div class="card"><h2>Backup</h2><p class="mut" style="margin-bottom:8px">Os dados ficam só neste aparelho. Faça backup com frequência. O arquivo é criptografado.</p>
+    <label>Lembrar de fazer backup a cada</label><select data-act="cfg" data-k="backupDias">${[[0, 'Nunca lembrar'], [7, '7 dias'], [15, '15 dias'], [30, '30 dias']].map(([n, t]) => `<option value="${n}" ${+s.backupDias === n ? 'selected' : ''}>${t}</option>`).join('')}</select>
+    <p class="mut" style="margin:6px 0 8px">${s.lastBackup ? 'Último backup: ' + fmtD(s.lastBackup) : 'Nenhum backup feito ainda.'}</p>
     <div class="row"><button class="b s" data-act="export">⬇ Exportar</button><label class="b s o" style="margin:0">⬆ Importar<input type="file" accept=".json" data-act="import" hidden></label></div></div>`;
 }
 function editType(id) {
@@ -435,11 +643,26 @@ const ACT = {
   newAppt: () => newAppt(),
   editAppt: el => { const a = S.appts.find(x => x.id === el.dataset.id);
     modal('Editar consulta', apptForm(a), d => saveAppt(d, a.id), 'Salvar', `<button type="button" class="b r" data-act="cancelAppt" data-id="${a.id}">Cancelar consulta</button>`); },
-  cancelAppt: el => { if (confirm('Cancelar esta consulta?')) { S.appts.find(x => x.id === el.dataset.id).status = 'cancelada'; save(); dlg.close(); render(); } },
-  setSt: el => { S.appts.find(x => x.id === el.dataset.id).status = el.dataset.st; save(); render(); },
+  cancelAppt: el => { if (confirm('Cancelar esta consulta?')) { const a = S.appts.find(x => x.id === el.dataset.id); a.status = 'cancelada'; save(); dlg.close(); render(); offerWait(a); } },
+  setSt: el => { const a = S.appts.find(x => x.id === el.dataset.id); a.status = el.dataset.st; save(); render(); if (a.status === 'cancelada') offerWait(a); },
   finish: el => finish(el.dataset.id),
   wa: el => sendWA(el.dataset.id),
   mTab: el => { confTab = el.dataset.t; render(); },
+  goPend: () => { const p = pendentes()[0]; if (p) { day = p.date; render(); scrollTo(0, 0); } },
+  waAniv: el => sendAniv(el.dataset.id), skipAniv: el => sendAniv(el.dataset.id, true),
+  waitOpen: () => waitModal(), waitPat: el => { toast(addWait(el.dataset.id) ? 'Adicionado à lista de espera' : 'Já está na lista de espera'); },
+  waitAdd: () => { const pid = $('#wPat').value; if (!pid) return toast('Escolha o paciente'); if (!addWait(pid, $('#wPref').value)) return toast('Já está na lista'); waitModal(curSlot()); },
+  waitDel: el => { S.wait = S.wait.filter(w => w.id !== el.dataset.id); save(); waitModal(curSlot()); },
+  waitWA: el => { const w = S.wait.find(x => x.id === el.dataset.id), p = patient(w?.patientId), sl = curSlot();
+    const url = waLink(p?.telefone, fillSlot(S.settings.msgEspera, p, sl.date, sl.time)); if (!url) return toast('Paciente sem telefone cadastrado'); location.href = url; },
+  waitSched: el => { const w = S.wait.find(x => x.id === el.dataset.id), sl = curSlot(); dlg.close(); newAppt({ patientId: w.patientId, date: sl.date, time: sl.time }); },
+  newBlock: () => editBlock(null, { from: day, to: day }), editBlock: el => editBlock(el.dataset.id),
+  delBlock: el => { if (confirm('Excluir este bloqueio?')) { S.blocks = S.blocks.filter(b => b.id !== el.dataset.id); save(); dlg.close(); render(); } },
+  fullNote: el => fullNote(el.dataset.id), newPack: el => newPack(el.dataset.id),
+  delPack: el => { const k = S.packs.find(x => x.id === el.dataset.id); if (k && confirm('Excluir este pacote? Os lançamentos do caixa são mantidos.')) { S.packs = S.packs.filter(x => x !== k); save(); patientCard(k.patientId); } },
+  editConv: el => editConv(el.dataset.id), recvConv: el => recvConv(el.dataset.c),
+  delConv: el => { if (confirm('Excluir este convênio? Os pacientes continuam com o nome digitado.')) { S.convenios = S.convenios.filter(c => c.id !== el.dataset.id); save(); dlg.close(); render(); } },
+  report: () => report(), csv: () => csv(),
   waPos: el => sendFU('pos', el.dataset.id, el.dataset.d), waSem: el => sendFU('sem', el.dataset.id),
   skipPos: el => skipFU('pos', el.dataset.id, el.dataset.d), skipSem: el => skipFU('sem', el.dataset.id),
   receive: el => receive(el.dataset.id),
@@ -448,7 +671,7 @@ const ACT = {
   newPatient: () => editPatient(),
   patient: el => patientCard(el.dataset.id),
   editPatient: el => editPatient(el.dataset.id),
-  delPatient: el => { if (confirm('Excluir o paciente, suas consultas e anotações? Os lançamentos do caixa são mantidos, sem o nome. Não dá para desfazer.')) { const id = el.dataset.id; const ids = S.appts.filter(a => a.patientId === id).map(a => a.id); S.cash.forEach(c => { if (ids.includes(c.apptId)) { const k = c.desc.lastIndexOf(' — '); c.desc = (k >= 0 ? c.desc.slice(0, k) : c.desc) + ' — paciente excluído'; } }); S.patients = S.patients.filter(p => p.id !== id); S.appts = S.appts.filter(a => a.patientId !== id); save(); dlg.close(); render(); } },
+  delPatient: el => { if (confirm('Excluir o paciente, suas consultas e anotações? Os lançamentos do caixa são mantidos, sem o nome. Não dá para desfazer.')) { const id = el.dataset.id; const ids = S.appts.filter(a => a.patientId === id).map(a => a.id), pks = S.packs.filter(k => k.patientId === id).map(k => k.id); S.cash.forEach(c => { if (ids.includes(c.apptId) || pks.includes(c.packId)) { const k = c.desc.lastIndexOf(' — '); c.desc = (k >= 0 ? c.desc.slice(0, k) : c.desc) + ' — paciente excluído'; } }); S.patients = S.patients.filter(p => p.id !== id); S.packs = S.packs.filter(k => k.patientId !== id); S.wait = S.wait.filter(w => w.patientId !== id); S.appts = S.appts.filter(a => a.patientId !== id); save(); dlg.close(); render(); } },
   apptFor: el => newAppt({ patientId: el.dataset.id }),
   addNote: el => { const v = $('#newNote').value.trim(); if (!v) return; (patient(el.dataset.id).history ||= []).unshift({ date: today(), text: v }); save(); patientCard(el.dataset.id); },
   cashFrom: el => { cashFrom = el.value; render(); }, cashTo: el => { cashTo = el.value; render(); },
@@ -487,6 +710,7 @@ async function exportBackup() {
   if (c?.enc && DK) { // backup abre com o PIN ou com o código de recuperação
     await saveChain.catch(() => {});
     download(`backup-agenda-${today()}.json`, JSON.stringify({ app: 'agenda-clinica', v: 3, kek: c.kek, rec: c.rec, ...await encText(DK, JSON.stringify(S)) }), 'application/json');
+    S.settings.lastBackup = today(); save();
     return toast('Backup protegido pelo seu PIN');
   }
   modal('Proteger o backup', `<p class="mut">O backup é criptografado. Crie uma senha para ele e guarde-a: sem a senha o arquivo não abre, e não há como recuperá-la.</p>
@@ -497,7 +721,7 @@ async function exportBackup() {
     (async () => {
       const salt = newSalt();
       download(`backup-agenda-${today()}.json`, JSON.stringify({ app: 'agenda-clinica', v: 2, salt, iter: KDF_ITER, ...await encText(await deriveKey(d.p, salt, KDF_ITER), JSON.stringify(S)) }), 'application/json');
-      dlg.close(); toast('Backup criptografado salvo');
+      S.settings.lastBackup = today(); save(); dlg.close(); render(); toast('Backup criptografado salvo');
     })();
     return false;
   }, 'Exportar');
@@ -541,30 +765,41 @@ function cleanData(d) {
   const out = structuredClone(DEF);
   out.settings = { clinica: tx(st.clinica, 100) || DEF.settings.clinica, slot: Math.max(5, num(st.slot, 30)), inicio: reTime.test(st.inicio) ? st.inicio : DEF.settings.inicio,
     fim: reTime.test(st.fim) ? st.fim : DEF.settings.fim, msgConfirma: tx(st.msgConfirma, 1500) || DEF.settings.msgConfirma,
-    msgPos: tx(st.msgPos, 1500) || DEF.settings.msgPos, msgSem: tx(st.msgSem, 1500) || DEF.settings.msgSem };
+    msgPos: tx(st.msgPos, 1500) || DEF.settings.msgPos, msgSem: tx(st.msgSem, 1500) || DEF.settings.msgSem,
+    msgAniv: tx(st.msgAniv, 1500) || DEF.settings.msgAniv, msgEspera: tx(st.msgEspera, 1500) || DEF.settings.msgEspera,
+    backupDias: [0, 7, 15, 30].includes(+st.backupDias) ? +st.backupDias : 7, lastBackup: reDate.test(st.lastBackup) ? st.lastBackup : '' };
   const types = arr(d.types).filter(t => reId.test(t.id)).map(t => ({ id: t.id, nome: tx(t.nome, 80), duracao: Math.max(5, num(t.duracao, 30)), preco: Math.max(0, num(t.preco)), retornoDias: Math.max(0, num(t.retornoDias)),
     posDias: Array.isArray(t.posDias) ? POS_OPTS.filter(n => t.posDias.map(Number).includes(n)) : [], semDias: SEM_OPTS.includes(+t.semDias) ? +t.semDias : 0 }));
   if (types.length) out.types = types;
   out.patients = arr(d.patients).filter(p => reId.test(p.id)).map(p => ({ id: p.id, nome: tx(p.nome, 120), telefone: tx(p.telefone, 30), nasc: reDate.test(p.nasc) ? p.nasc : '',
     cpf: tx(p.cpf, 20), convenio: tx(p.convenio, 80), endereco: tx(p.endereco, 200), obs: tx(p.obs, 1000),
-    history: arr(p.history).filter(h => reDate.test(h.date)).map(h => ({ date: h.date, text: tx(h.text, 5000) })),
+    history: arr(p.history).filter(h => reDate.test(h.date)).map(h => ({ date: h.date, text: tx(h.text, 5000), queixa: tx(h.queixa, 2000), diag: tx(h.diag, 2000), presc: tx(h.presc, 3000) })),
+    ...(/^\d{4}$/.test(p.anivSent) ? { anivSent: p.anivSent } : {}),
     ...(reDate.test(p.semSent) ? { semSent: p.semSent } : {}) }));
   out.appts = arr(d.appts).filter(a => reId.test(a.id) && reId.test(a.patientId) && reId.test(a.typeId) && reDate.test(a.date) && reTime.test(a.time)).map(a => ({
     id: a.id, patientId: a.patientId, typeId: a.typeId, date: a.date, time: a.time, kind: Object.hasOwn(KIND, a.kind) ? a.kind : 'consulta', status: Object.hasOwn(STATUS, a.status) ? a.status : 'agendada',
     price: Math.max(0, num(a.price)), paid: !!a.paid, notes: tx(a.notes, 300), ...(typeof a.confirmSentAt === 'string' ? { confirmSentAt: a.confirmSentAt.slice(0, 40) } : {}),
+    ...(reId.test(a.packId) ? { packId: a.packId } : {}),
     ...(a.posSent && typeof a.posSent === 'object' ? { posSent: Object.fromEntries(POS_OPTS.filter(n => typeof a.posSent[n] === 'string').map(n => [n, a.posSent[n].slice(0, 40)])) } : {}) }));
   out.cash = arr(d.cash).filter(c => reId.test(c.id) && reDate.test(c.date)).map(c => ({ id: c.id, date: c.date, desc: tx(c.desc, 200), amount: Math.max(0, num(c.amount)),
-    kind: c.kind === 'out' ? 'out' : 'in', method: tx(c.method, 40), ...(reId.test(c.apptId) ? { apptId: c.apptId } : {}) }));
+    kind: c.kind === 'out' ? 'out' : 'in', method: tx(c.method, 40), ...(reId.test(c.apptId) ? { apptId: c.apptId } : {}), ...(reId.test(c.packId) ? { packId: c.packId } : {}) }));
+  out.convenios = arr(d.convenios).filter(c => reId.test(c.id)).map(c => ({ id: c.id, nome: tx(c.nome, 80), precos: Object.fromEntries(Object.entries(c.precos && typeof c.precos === 'object' ? c.precos : {})
+    .filter(([k, v]) => reId.test(k) && v !== '' && v !== null && Number.isFinite(+v)).slice(0, 100).map(([k, v]) => [k, Math.max(0, +v)])) }));
+  out.blocks = arr(d.blocks).filter(b => reId.test(b.id) && reDate.test(b.from) && reDate.test(b.to)).map(b => ({ id: b.id, from: b.from, to: b.to,
+    t1: reTime.test(b.t1) && reTime.test(b.t2) ? b.t1 : '', t2: reTime.test(b.t1) && reTime.test(b.t2) ? b.t2 : '', note: tx(b.note, 100) }));
+  out.wait = arr(d.wait).filter(w => reId.test(w.id) && reId.test(w.patientId)).map(w => ({ id: w.id, patientId: w.patientId, pref: tx(w.pref, 100), since: reDate.test(w.since) ? w.since : today() }));
+  out.packs = arr(d.packs).filter(k => reId.test(k.id) && reId.test(k.patientId)).map(k => { const total = Math.min(999, Math.max(1, Math.floor(num(k.total, 1)))); return { id: k.id, patientId: k.patientId, nome: tx(k.nome, 80), total, used: Math.min(total, Math.max(0, Math.floor(num(k.used)))), valor: Math.max(0, num(k.valor)), date: reDate.test(k.date) ? k.date : today() }; });
   return out;
 }
 // Cópia dos dados de UM paciente em texto legível (direito de acesso/portabilidade do titular)
 function exportPatient(id) {
   const p = patient(id); if (!p) return;
   const ap = S.appts.filter(a => a.patientId === id).sort((a, b) => (a.date + a.time).localeCompare(b.date + b.time));
-  const ids = ap.map(a => a.id), pay = S.cash.filter(c => ids.includes(c.apptId));
+  const ids = ap.map(a => a.id), pks = S.packs.filter(k => k.patientId === id).map(k => k.id), pay = S.cash.filter(c => ids.includes(c.apptId) || pks.includes(c.packId));
   const lines = [`DADOS DO PACIENTE — ${S.settings.clinica}`, `Gerado em ${fmtD(today())}`, '',
     `Nome: ${p.nome}`, `Telefone: ${p.telefone || ''}`, `Nascimento: ${fmtD(p.nasc)}`, `CPF: ${p.cpf || ''}`, `Convênio: ${p.convenio || ''}`, `Endereço: ${p.endereco || ''}`, `Observações/alergias: ${p.obs || ''}`, '',
-    'ANOTAÇÕES', ...((p.history || []).map(h => `- ${fmtD(h.date)}: ${h.text}`)), '', 'CONSULTAS',
+    'ANOTAÇÕES', ...((p.history || []).map(h => `- ${fmtD(h.date)}: ${[h.queixa && 'Queixa: ' + h.queixa, h.diag && 'Diagnóstico: ' + h.diag, h.presc && 'Prescrição/conduta: ' + h.presc, h.text].filter(Boolean).join(' | ')}`)), '', 'PACOTES DE SESSÕES',
+    ...S.packs.filter(k => k.patientId === id).map(k => `- ${k.nome}: ${k.used}/${k.total} sessões usadas`), '', 'CONSULTAS',
     ...ap.map(a => `- ${fmtD(a.date)} ${a.time} · ${type(a.typeId)?.nome || ''} · ${STATUS[a.status]}${a.notes ? ' · ' + a.notes : ''}`), '', 'PAGAMENTOS',
     ...pay.map(c => `- ${fmtD(c.date)} · ${brl(c.amount)} · ${c.method || ''}`)];
   download(`dados-paciente-${p.nome.split(' ')[0].toLowerCase().replace(/[^a-z0-9]/g, '') || 'paciente'}.txt`, lines.join('\r\n'), 'text/plain;charset=utf-8');
