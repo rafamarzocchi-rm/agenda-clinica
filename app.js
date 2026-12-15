@@ -1,5 +1,5 @@
 'use strict';
-const APP_VERSION = '1.5.0'; // manter igual ao version.json
+const APP_VERSION = '1.6.0'; // manter igual ao version.json
 /* ===== Dados (localStorage) — cifrados com o PIN quando há PIN ===== */
 const KEY = 'agendaClinica.v1', ENC_KEY = 'agendaClinica.enc';
 const LOCK_KEY = 'agendaClinica.lock', LOCK_SKIP = 'agendaClinica.lockSkip', LOCK_FAIL = 'agendaClinica.lockFail';
@@ -33,16 +33,19 @@ const normRec = t => [...String(t || '').toUpperCase()].filter(ch => REC_ABC.inc
 const DEF = {
   settings: {
     clinica: 'Minha Clínica', slot: 30, inicio: '08:00', fim: '18:00',
-    msgConfirma: 'Olá, {nome}! Aqui é da {clinica}. Passando para confirmar sua consulta ({tipo}) {dia}, {data}, às {hora}. Pode confirmar sua presença? Responda SIM para confirmar ou avise se precisar remarcar. 😊'
+    msgConfirma: 'Olá, {nome}! Aqui é da {clinica}. Passando para confirmar seu atendimento de {tipo} {dia}, {data}, às {hora}. Pode confirmar sua presença? Responda SIM para confirmar ou avise se precisar remarcar. 😊',
+    msgPos: 'Olá, {nome}! Aqui é da {clinica}. Já faz {dias} dias desde seu atendimento de {tipo}, em {data}. Como você está se sentindo? Os sintomas ainda persistem ou já sumiram? Se precisar, é só responder por aqui. 😊',
+    msgSem: 'Olá, {nome}! Aqui é da {clinica}. Faz {dias} dias desde seu último atendimento, em {data}. Como você está? Está precisando de uma consulta ou de um retorno? Se quiser, verifico um horário para você. 😊'
   },
   patients: [], types: [
-    { id: 't1', nome: 'Consulta', duracao: 30, preco: 200, retornoDias: 30 },
+    { id: 't1', nome: 'Consulta', duracao: 30, preco: 200, retornoDias: 30, posDias: [3, 10], semDias: 30 },
     { id: 't2', nome: 'Retorno', duracao: 20, preco: 0, retornoDias: 0 },
     { id: 't3', nome: 'Revisão', duracao: 20, preco: 100, retornoDias: 0 }
   ], appts: [], cash: []
 };
-let S = load();
-const normalize = d => ({ ...structuredClone(DEF), ...d, settings: { ...DEF.settings, ...d.settings } });
+const OLD_CONF = "Olá, {nome}! Aqui é da {clinica}. Passando para confirmar sua consulta ({tipo}) {dia}, {data}, às {hora}. Pode confirmar sua presença? Responda SIM para confirmar ou avise se precisar remarcar. 😊";
+const normalize = d => { const o = { ...structuredClone(DEF), ...d, settings: { ...DEF.settings, ...d.settings } }; if (o.settings.msgConfirma === OLD_CONF) o.settings.msgConfirma = DEF.settings.msgConfirma; return o; };
+let S = load(); // normalize precisa existir antes desta linha (senão a leitura falha e o app abre vazio)
 function load() {
   if (lockCfg()?.enc) return structuredClone(DEF); // cifrado: só abre depois do PIN
   try { const d = JSON.parse(localStorage.getItem(KEY)); if (d) return normalize(d); } catch (e) {}
@@ -87,10 +90,10 @@ function waLink(phone, text) {
   if (n.length <= 11) n = '55' + n;
   return `https://wa.me/${n}?text=${encodeURIComponent(text)}`;
 }
-function fillMsg(tpl, a) {
+function fillMsg(tpl, a, dias = '') {
   const p = patient(a.patientId), t = type(a.typeId);
   return tpl.replace(/\{nome\}/g, (p?.nome || '').split(' ')[0]).replace(/\{clinica\}/g, S.settings.clinica)
-    .replace(/\{tipo\}/g, t?.nome || KIND[a.kind]).replace(/\{data\}/g, fmtD(a.date)).replace(/\{dia\}/g, dow(a.date)).replace(/\{hora\}/g, a.time);
+    .replace(/\{tipo\}/g, t?.nome || KIND[a.kind]).replace(/\{data\}/g, fmtD(a.date)).replace(/\{dia\}/g, dow(a.date)).replace(/\{hora\}/g, a.time).replace(/\{dias\}/g, dias);
 }
 
 /* ===== Modal ===== */
@@ -111,15 +114,15 @@ function modal(title, body, onSave, saveLabel = 'Salvar', extraFooter = '') {
 dlg.addEventListener('click', e => { if (e.target.matches('[data-close]')) dlg.close(); });
 
 /* ===== Navegação ===== */
-let view = 'agenda', day = today(), confDay = addDays(today(), 1), cashFrom = today(), cashTo = today(), q = '';
-const TITLES = { agenda: 'Agenda', confirmar: 'Confirmar consultas', pacientes: 'Pacientes', caixa: 'Caixa', config: 'Ajustes' };
+let view = 'agenda', day = today(), confDay = addDays(today(), 1), confTab = 'conf', cashFrom = today(), cashTo = today(), q = '';
+const TITLES = { agenda: 'Agenda', confirmar: 'Mensagens', pacientes: 'Pacientes', caixa: 'Caixa', config: 'Ajustes' };
 $('#nav').addEventListener('click', e => { const b = e.target.closest('button'); if (b) { view = b.dataset.view; render(); scrollTo(0, 0); } });
 
 function render() {
   $('#title').textContent = TITLES[view];
   $('#clinicName').textContent = S.settings.clinica;
   document.querySelectorAll('#nav button').forEach(b => b.classList.toggle('on', b.dataset.view === view));
-  $('#app').innerHTML = { agenda: vAgenda, confirmar: vConfirmar, pacientes: vPacientes, caixa: vCaixa, config: vConfig }[view]();
+  $('#app').innerHTML = { agenda: vAgenda, confirmar: vMensagens, pacientes: vPacientes, caixa: vCaixa, config: vConfig }[view]();
   if (view === 'pacientes') { const i = $('#q'); if (i && q) { i.focus(); i.setSelectionRange(q.length, q.length); } }
 }
 
@@ -212,6 +215,73 @@ function finish(id) {
   }, 'Finalizar');
 }
 function addCash(c) { S.cash.push({ id: uid(), ...c }); save(); }
+
+/* ===== Mensagens: confirmação, pós-consulta e paciente sem consulta ===== */
+const POS_OPTS = [3, 5, 10], SEM_OPTS = [15, 30, 45, 60];
+const daysBetween = (a, b) => Math.round((parse(b) - parse(a)) / 864e5);
+// Pós-consulta: consulta atendida + dia configurado no tipo; aparece no dia e fica 7 dias até enviar ou dispensar
+function posList() {
+  const t0 = today(), out = [];
+  S.appts.forEach(a => { if (a.status !== 'atendida') return;
+    (type(a.typeId)?.posDias || []).forEach(d => { const due = addDays(a.date, d);
+      if (due <= t0 && due >= addDays(t0, -7) && !a.posSent?.[d]) out.push({ a, d, due }); }); });
+  return out.sort((x, y) => x.due.localeCompare(y.due));
+}
+// Sem consulta: última consulta atendida há X dias (X do tipo dela) e nada agendado pela frente
+function semList() {
+  const t0 = today(), out = [];
+  S.patients.forEach(p => { const ap = S.appts.filter(a => a.patientId === p.id);
+    if (ap.some(a => ['agendada', 'confirmada'].includes(a.status) && a.date >= t0)) return;
+    const last = ap.filter(a => a.status === 'atendida' && a.date <= t0).sort((x, y) => y.date.localeCompare(x.date))[0];
+    const lim = last && type(last.typeId)?.semDias || 0; if (!lim) return;
+    const dias = daysBetween(last.date, t0);
+    if (dias >= lim && p.semSent !== last.date) out.push({ p, a: last, dias }); });
+  return out.sort((x, y) => y.dias - x.dias);
+}
+function vMensagens() {
+  const np = posList().length, ns = semList().length;
+  const tab = (k, t, n) => `<button class="b s ${confTab === k ? '' : 'o'}" data-act="mTab" data-t="${k}">${t}${n ? ` (${n})` : ''}</button>`;
+  return `<div class="row" style="margin-bottom:10px;flex-wrap:wrap">${tab('conf', 'Confirmação')}${tab('pos', 'Pós-consulta', np)}${tab('sem', 'Sem consulta', ns)}</div>`
+    + (confTab === 'pos' ? vPos() : confTab === 'sem' ? vSem() : vConfirmar());
+}
+function vPos() {
+  const l = posList();
+  return `<p class="mut" style="margin-bottom:8px">Perguntar se os sintomas persistem ou sumiram. Aparecem consultas <b>atendidas</b> nos dias configurados no tipo de consulta (Ajustes).</p>`
+    + (l.length ? l.map(({ a, d, due }) => { const p = patient(a.patientId);
+      return `<div class="card"><div class="big">${esc(p?.nome)}</div>
+      <div class="mut">${esc(type(a.typeId)?.nome || '')} em ${fmtD(a.date)} · ${d} dias depois${due < today() ? ` · atrasada ${daysBetween(due, today())} dia(s)` : ' · hoje'}<br>${esc(p?.telefone || 'sem telefone')}</div>
+      <div class="row" style="margin-top:8px"><button class="b s g" data-act="waPos" data-id="${a.id}" data-d="${d}">💬 Perguntar como está</button>
+      <button class="b s o" data-act="skipPos" data-id="${a.id}" data-d="${d}">Dispensar</button></div></div>`; }).join('')
+      : '<div class="empty">Nenhum acompanhamento pendente.</div>');
+}
+function vSem() {
+  const l = semList();
+  return `<p class="mut" style="margin-bottom:8px">Pacientes sem consulta marcada e com a última consulta atendida há mais tempo que o definido no tipo (Ajustes).</p>`
+    + (l.length ? l.map(({ p, a, dias }) => `<div class="card"><div class="big">${esc(p.nome)}</div>
+      <div class="mut">Última consulta: ${fmtD(a.date)} (${esc(type(a.typeId)?.nome || '')}) · há ${dias} dias<br>${esc(p.telefone || 'sem telefone')}</div>
+      <div class="row" style="margin-top:8px"><button class="b s g" data-act="waSem" data-id="${p.id}">💬 Perguntar se precisa de consulta</button>
+      <button class="b s o" data-act="skipSem" data-id="${p.id}">Dispensar</button></div></div>`).join('')
+      : '<div class="empty">Nenhum paciente por aqui.</div>');
+}
+function sendFU(kind, id, d) {
+  const now = new Date().toISOString();
+  if (kind === 'pos') {
+    const it = posList().find(x => x.a.id === id && x.d === +d); if (!it) return;
+    const url = waLink(patient(it.a.patientId)?.telefone, fillMsg(S.settings.msgPos, it.a, it.d));
+    if (!url) return toast('Paciente sem telefone cadastrado');
+    (it.a.posSent ||= {})[it.d] = now; save(); location.href = url; render();
+  } else {
+    const it = semList().find(x => x.p.id === id); if (!it) return;
+    const url = waLink(it.p.telefone, fillMsg(S.settings.msgSem, it.a, it.dias));
+    if (!url) return toast('Paciente sem telefone cadastrado');
+    it.p.semSent = it.a.date; save(); location.href = url; render();
+  }
+}
+function skipFU(kind, id, d) {
+  if (kind === 'pos') { const a = S.appts.find(x => x.id === id); if (a) (a.posSent ||= {})[d] = 'dispensado'; }
+  else { const it = semList().find(x => x.p.id === id); if (it) it.p.semSent = it.a.date; }
+  save(); render();
+}
 
 /* ===== Confirmação por WhatsApp ===== */
 function vConfirmar() {
@@ -316,12 +386,18 @@ function vConfig() {
     <label>Nome da clínica</label><input data-act="cfg" data-k="clinica" value="${esc(s.clinica)}">
     <div class="grid2"><div><label>Abre às</label><input type="time" data-act="cfg" data-k="inicio" value="${s.inicio}"></div><div><label>Fecha às</label><input type="time" data-act="cfg" data-k="fim" value="${s.fim}"></div></div></div>
     <div class="card"><h2>Tipos de consulta</h2>
-    ${S.types.map(t => `<div class="row sp" style="padding:6px 0;border-bottom:1px solid var(--bd)"><div><b>${esc(t.nome)}</b><div class="mut">${t.duracao} min · ${brl(t.preco)}${t.retornoDias ? ` · retorno em ${t.retornoDias} dias` : ''}</div></div>
+    ${S.types.map(t => `<div class="row sp" style="padding:6px 0;border-bottom:1px solid var(--bd)"><div><b>${esc(t.nome)}</b><div class="mut">${t.duracao} min · ${brl(t.preco)}${t.retornoDias ? ` · retorno em ${t.retornoDias} dias` : ''}${(t.posDias || []).length ? ` · pós-consulta: ${t.posDias.join(', ')} dias` : ''}${t.semDias ? ` · alerta sem consulta: ${t.semDias} dias` : ''}</div></div>
     <button class="b s o" data-act="editType" data-id="${t.id}">Editar</button></div>`).join('')}
     <button class="b s" style="margin-top:8px" data-act="editType">+ Novo tipo</button></div>
     <div class="card"><h2>Mensagem de confirmação (WhatsApp)</h2>
     <p class="mut">Variáveis: {nome} {data} {dia} {hora} {tipo} {clinica}</p>
     <textarea data-act="cfg" data-k="msgConfirma" style="min-height:120px">${esc(s.msgConfirma)}</textarea></div>
+    <div class="card"><h2>Mensagem de acompanhamento pós-consulta</h2>
+    <p class="mut">Variáveis: {nome} {data} {tipo} {clinica} {dias} (dias desde a consulta). Os dias de envio são definidos em cada tipo de consulta.</p>
+    <textarea data-act="cfg" data-k="msgPos" style="min-height:120px">${esc(s.msgPos)}</textarea></div>
+    <div class="card"><h2>Mensagem para paciente sem consulta</h2>
+    <p class="mut">Variáveis: {nome} {data} {tipo} {clinica} {dias} (dias desde a última consulta). O prazo é definido em cada tipo de consulta.</p>
+    <textarea data-act="cfg" data-k="msgSem" style="min-height:120px">${esc(s.msgSem)}</textarea></div>
     <div class="card"><h2>Segurança</h2>${lockCfg() ? `
     <label>Bloquear ao voltar para o app após</label><select data-act="lockMin">${[[0, 'Imediatamente'], [1, '1 minuto'], [5, '5 minutos'], [15, '15 minutos']].map(([m, t]) => `<option value="${m}" ${lockCfg().min === m ? 'selected' : ''}>${t}</option>`).join('')}</select>
     <div class="row" style="margin-top:8px"><button class="b s" data-act="lockNow">🔒 Bloquear agora</button><button class="b s o" data-act="pinChange">Alterar PIN</button><button class="b s r" data-act="pinRemove">Remover PIN</button></div>
@@ -340,8 +416,12 @@ function editType(id) {
   const t = id ? type(id) : {};
   modal(id ? 'Editar tipo' : 'Novo tipo', `<label>Nome</label><input name="nome" required value="${esc(t.nome || '')}">
     <div class="grid2"><div><label>Duração (min)</label><input type="number" name="duracao" min="5" value="${t.duracao || 30}"></div><div><label>Preço (R$)</label><input type="number" step="0.01" name="preco" value="${t.preco ?? 0}"></div></div>
-    <label>Sugerir retorno após (dias, 0 = não)</label><input type="number" name="retornoDias" min="0" value="${t.retornoDias || 0}">`, d => {
-    const v = { nome: d.nome, duracao: +d.duracao, preco: +d.preco, retornoDias: +d.retornoDias };
+    <label>Sugerir retorno após (dias, 0 = não)</label><input type="number" name="retornoDias" min="0" value="${t.retornoDias || 0}">
+    <label>Acompanhamento pós-consulta: enviar mensagem após</label>
+    <div class="row" style="flex-wrap:wrap;gap:14px">${POS_OPTS.map(n => `<label style="display:flex;gap:6px;align-items:center;margin:0"><input type="checkbox" name="pos${n}" style="width:auto" ${(t.posDias || []).includes(n) ? 'checked' : ''}>${n} dias</label>`).join('')}</div>
+    <label>Alerta de paciente sem consulta após</label>
+    <select name="semDias"><option value="0">Não avisar</option>${SEM_OPTS.map(n => `<option value="${n}" ${t.semDias === n ? 'selected' : ''}>${n} dias</option>`).join('')}</select>`, d => {
+    const v = { nome: d.nome, duracao: +d.duracao, preco: +d.preco, retornoDias: +d.retornoDias, posDias: POS_OPTS.filter(n => d['pos' + n]), semDias: SEM_OPTS.includes(+d.semDias) ? +d.semDias : 0 };
     if (id) Object.assign(t, v); else S.types.push({ id: uid(), ...v }); save();
   }, 'Salvar', id ? `<button type="button" class="b r" data-act="delType" data-id="${id}">Excluir</button>` : '');
 }
@@ -359,6 +439,9 @@ const ACT = {
   setSt: el => { S.appts.find(x => x.id === el.dataset.id).status = el.dataset.st; save(); render(); },
   finish: el => finish(el.dataset.id),
   wa: el => sendWA(el.dataset.id),
+  mTab: el => { confTab = el.dataset.t; render(); },
+  waPos: el => sendFU('pos', el.dataset.id, el.dataset.d), waSem: el => sendFU('sem', el.dataset.id),
+  skipPos: el => skipFU('pos', el.dataset.id, el.dataset.d), skipSem: el => skipFU('sem', el.dataset.id),
   receive: el => receive(el.dataset.id),
   quickPatient: () => { const keep = Object.fromEntries(new FormData($('#mf'))); editPatient(null, id => newAppt({ ...keep, patientId: id })); },
   search: el => { q = el.value; render(); },
@@ -457,15 +540,19 @@ function cleanData(d) {
   const st = d.settings && typeof d.settings === 'object' ? d.settings : {};
   const out = structuredClone(DEF);
   out.settings = { clinica: tx(st.clinica, 100) || DEF.settings.clinica, slot: Math.max(5, num(st.slot, 30)), inicio: reTime.test(st.inicio) ? st.inicio : DEF.settings.inicio,
-    fim: reTime.test(st.fim) ? st.fim : DEF.settings.fim, msgConfirma: tx(st.msgConfirma, 1500) || DEF.settings.msgConfirma };
-  const types = arr(d.types).filter(t => reId.test(t.id)).map(t => ({ id: t.id, nome: tx(t.nome, 80), duracao: Math.max(5, num(t.duracao, 30)), preco: Math.max(0, num(t.preco)), retornoDias: Math.max(0, num(t.retornoDias)) }));
+    fim: reTime.test(st.fim) ? st.fim : DEF.settings.fim, msgConfirma: tx(st.msgConfirma, 1500) || DEF.settings.msgConfirma,
+    msgPos: tx(st.msgPos, 1500) || DEF.settings.msgPos, msgSem: tx(st.msgSem, 1500) || DEF.settings.msgSem };
+  const types = arr(d.types).filter(t => reId.test(t.id)).map(t => ({ id: t.id, nome: tx(t.nome, 80), duracao: Math.max(5, num(t.duracao, 30)), preco: Math.max(0, num(t.preco)), retornoDias: Math.max(0, num(t.retornoDias)),
+    posDias: Array.isArray(t.posDias) ? POS_OPTS.filter(n => t.posDias.map(Number).includes(n)) : [], semDias: SEM_OPTS.includes(+t.semDias) ? +t.semDias : 0 }));
   if (types.length) out.types = types;
   out.patients = arr(d.patients).filter(p => reId.test(p.id)).map(p => ({ id: p.id, nome: tx(p.nome, 120), telefone: tx(p.telefone, 30), nasc: reDate.test(p.nasc) ? p.nasc : '',
     cpf: tx(p.cpf, 20), convenio: tx(p.convenio, 80), endereco: tx(p.endereco, 200), obs: tx(p.obs, 1000),
-    history: arr(p.history).filter(h => reDate.test(h.date)).map(h => ({ date: h.date, text: tx(h.text, 5000) })) }));
+    history: arr(p.history).filter(h => reDate.test(h.date)).map(h => ({ date: h.date, text: tx(h.text, 5000) })),
+    ...(reDate.test(p.semSent) ? { semSent: p.semSent } : {}) }));
   out.appts = arr(d.appts).filter(a => reId.test(a.id) && reId.test(a.patientId) && reId.test(a.typeId) && reDate.test(a.date) && reTime.test(a.time)).map(a => ({
     id: a.id, patientId: a.patientId, typeId: a.typeId, date: a.date, time: a.time, kind: Object.hasOwn(KIND, a.kind) ? a.kind : 'consulta', status: Object.hasOwn(STATUS, a.status) ? a.status : 'agendada',
-    price: Math.max(0, num(a.price)), paid: !!a.paid, notes: tx(a.notes, 300), ...(typeof a.confirmSentAt === 'string' ? { confirmSentAt: a.confirmSentAt.slice(0, 40) } : {}) }));
+    price: Math.max(0, num(a.price)), paid: !!a.paid, notes: tx(a.notes, 300), ...(typeof a.confirmSentAt === 'string' ? { confirmSentAt: a.confirmSentAt.slice(0, 40) } : {}),
+    ...(a.posSent && typeof a.posSent === 'object' ? { posSent: Object.fromEntries(POS_OPTS.filter(n => typeof a.posSent[n] === 'string').map(n => [n, a.posSent[n].slice(0, 40)])) } : {}) }));
   out.cash = arr(d.cash).filter(c => reId.test(c.id) && reDate.test(c.date)).map(c => ({ id: c.id, date: c.date, desc: tx(c.desc, 200), amount: Math.max(0, num(c.amount)),
     kind: c.kind === 'out' ? 'out' : 'in', method: tx(c.method, 40), ...(reId.test(c.apptId) ? { apptId: c.apptId } : {}) }));
   return out;
