@@ -1,7 +1,35 @@
 'use strict';
-const APP_VERSION = '1.4.1'; // manter igual ao version.json
-/* ===== Dados (localStorage) ===== */
-const KEY = 'agendaClinica.v1';
+const APP_VERSION = '1.5.0'; // manter igual ao version.json
+/* ===== Dados (localStorage) — cifrados com o PIN quando há PIN ===== */
+const KEY = 'agendaClinica.v1', ENC_KEY = 'agendaClinica.enc';
+const LOCK_KEY = 'agendaClinica.lock', LOCK_SKIP = 'agendaClinica.lockSkip', LOCK_FAIL = 'agendaClinica.lockFail';
+const lockCfg = () => { try { return JSON.parse(localStorage.getItem(LOCK_KEY)); } catch { return null; } };
+const KDF_ITER = 600000;
+const b64 = u => { let s = ''; for (let i = 0; i < u.length; i += 0x8000) s += String.fromCharCode.apply(null, u.subarray(i, i + 0x8000)); return btoa(s); };
+const unb64 = s => Uint8Array.from(atob(s), c => c.charCodeAt(0));
+const newSalt = () => b64(crypto.getRandomValues(new Uint8Array(16)));
+let DK = null, DR = null; // chave de dados (CryptoKey) e seus bytes: existem só na memória, enquanto o app está destravado
+async function deriveKey(secret, salt, iter) {
+  const base = await crypto.subtle.importKey('raw', new TextEncoder().encode(secret), 'PBKDF2', false, ['deriveKey']);
+  return crypto.subtle.deriveKey({ name: 'PBKDF2', salt: unb64(salt), iterations: iter, hash: 'SHA-256' }, base, { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
+}
+async function encText(key, text) {
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  return { iv: b64(iv), ct: b64(new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, new TextEncoder().encode(text)))) };
+}
+async function decText(key, o) { return new TextDecoder().decode(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: unb64(o.iv) }, key, unb64(o.ct))); }
+// A chave dos dados é aleatória e fica guardada "embrulhada" de duas formas: pelo PIN e pelo código de recuperação.
+const dekKey = raw => crypto.subtle.importKey('raw', raw, 'AES-GCM', false, ['encrypt', 'decrypt']);
+async function wrapDek(secret, raw) {
+  const salt = newSalt(), k = await deriveKey(secret, salt, KDF_ITER), iv = crypto.getRandomValues(new Uint8Array(12));
+  return { salt, iter: KDF_ITER, iv: b64(iv), ct: b64(new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, k, raw))) };
+}
+async function unwrapDek(secret, w) { return new Uint8Array(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: unb64(w.iv) }, await deriveKey(secret, w.salt, w.iter), unb64(w.ct))); }
+const okWrap = w => !!w && typeof w.salt === 'string' && typeof w.iv === 'string' && typeof w.ct === 'string' && Number.isInteger(w.iter) && w.iter >= 100000 && w.iter <= 2000000;
+const REC_ABC = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'; // sem I, O, 0, 1 (confundem)
+const newRecCode = () => [...crypto.getRandomValues(new Uint8Array(20))].map(x => REC_ABC[x & 31]).join('');
+const fmtRec = c => c.match(/.{4}/g).join('-');
+const normRec = t => [...String(t || '').toUpperCase()].filter(ch => REC_ABC.includes(ch)).join('');
 const DEF = {
   settings: {
     clinica: 'Minha Clínica', slot: 30, inicio: '08:00', fim: '18:00',
@@ -14,11 +42,22 @@ const DEF = {
   ], appts: [], cash: []
 };
 let S = load();
+const normalize = d => ({ ...structuredClone(DEF), ...d, settings: { ...DEF.settings, ...d.settings } });
 function load() {
-  try { const d = JSON.parse(localStorage.getItem(KEY)); if (d) return { ...structuredClone(DEF), ...d, settings: { ...DEF.settings, ...d.settings } }; } catch (e) {}
+  if (lockCfg()?.enc) return structuredClone(DEF); // cifrado: só abre depois do PIN
+  try { const d = JSON.parse(localStorage.getItem(KEY)); if (d) return normalize(d); } catch (e) {}
   return structuredClone(DEF);
 }
-const save = () => localStorage.setItem(KEY, JSON.stringify(S));
+// Gravações cifradas são assíncronas e ficam numa fila, para manter a ordem
+let saveChain = Promise.resolve();
+const enqueue = fn => (saveChain = saveChain.catch(() => {}).then(fn));
+function save() {
+  if (lockCfg()?.enc) {
+    if (!DK) return; // bloqueado: nunca grava (evita sobrescrever os dados com a tela vazia)
+    const key = DK, txt = JSON.stringify(S);
+    enqueue(async () => localStorage.setItem(ENC_KEY, JSON.stringify(await encText(key, txt)))).catch(() => toast('Não foi possível salvar. Faça um backup.'));
+  } else localStorage.setItem(KEY, JSON.stringify(S));
+}
 
 /* ===== Utilidades ===== */
 const $ = (s, r = document) => r.querySelector(s);
@@ -209,12 +248,12 @@ function vPacientes() {
 function editPatient(id, after) {
   const p = id ? patient(id) : {};
   modal(id ? 'Editar paciente' : 'Novo paciente', `
-    <label>Nome completo</label><input name="nome" required value="${esc(p.nome || '')}">
+    <label>Nome completo</label><input name="nome" required autocomplete="off" value="${esc(p.nome || '')}">
     <div class="grid2"><div><label>WhatsApp (com DDD)</label><input name="telefone" type="tel" inputmode="tel" value="${esc(p.telefone || '')}" placeholder="11999998888"></div>
     <div><label>Nascimento</label><input type="date" name="nasc" value="${p.nasc || ''}"></div></div>
-    <div class="grid2"><div><label>CPF</label><input name="cpf" value="${esc(p.cpf || '')}"></div>
+    <div class="grid2"><div><label>CPF</label><input name="cpf" autocomplete="off" inputmode="numeric" value="${esc(p.cpf || '')}"></div>
     <div><label>Convênio</label><input name="convenio" value="${esc(p.convenio || '')}" placeholder="Particular"></div></div>
-    <label>Endereço</label><input name="endereco" value="${esc(p.endereco || '')}">
+    <label>Endereço</label><input name="endereco" autocomplete="off" value="${esc(p.endereco || '')}">
     <label>Observações / alergias</label><textarea name="obs">${esc(p.obs || '')}</textarea>`, d => {
     if (id) Object.assign(p, d); else { const np = { id: uid(), history: [], ...d }; S.patients.push(np); id = np.id; }
     save(); toast('Paciente salvo'); if (after) after(id);
@@ -230,6 +269,7 @@ function patientCard(id) {
     <p style="margin:8px 0">${next ? `<b>Próxima:</b> ${fmtD(next.date)} às ${next.time} (${KIND[next.kind]})` : '<span class="mut">Sem próxima consulta agendada</span>'}</p>
     <div class="row"><button type="button" class="b s" data-act="apptFor" data-id="${id}">+ Agendar</button>
     <button type="button" class="b s o" data-act="editPatient" data-id="${id}">Editar</button>
+    <button type="button" class="b s o" data-act="patientData" data-id="${id}">⬇ Baixar dados do paciente</button>
     ${p.telefone ? `<a class="b s o" target="whatsapp_web" href="${waLink(p.telefone, '')}">💬 WhatsApp</a>` : ''}</div>
     <hr><h2>Anotações</h2>
     <div class="row"><input id="newNote" placeholder="Nova anotação…" class="grow"><button type="button" class="b s" data-act="addNote" data-id="${id}">Adicionar</button></div>
@@ -284,11 +324,16 @@ function vConfig() {
     <textarea data-act="cfg" data-k="msgConfirma" style="min-height:120px">${esc(s.msgConfirma)}</textarea></div>
     <div class="card"><h2>Segurança</h2>${lockCfg() ? `
     <label>Bloquear ao voltar para o app após</label><select data-act="lockMin">${[[0, 'Imediatamente'], [1, '1 minuto'], [5, '5 minutos'], [15, '15 minutos']].map(([m, t]) => `<option value="${m}" ${lockCfg().min === m ? 'selected' : ''}>${t}</option>`).join('')}</select>
-    <div class="row" style="margin-top:8px"><button class="b s" data-act="lockNow">🔒 Bloquear agora</button><button class="b s o" data-act="pinChange">Alterar PIN</button><button class="b s r" data-act="pinRemove">Remover PIN</button></div>`
-    : '<p class="mut" style="margin-bottom:8px">Sem PIN: qualquer pessoa com o celular desbloqueado abre os dados.</p><button class="b s" data-act="pinCreate">Definir PIN</button>'}</div>
+    <div class="row" style="margin-top:8px"><button class="b s" data-act="lockNow">🔒 Bloquear agora</button><button class="b s o" data-act="pinChange">Alterar PIN</button><button class="b s r" data-act="pinRemove">Remover PIN</button></div>
+    <div class="row" style="margin-top:8px"><button class="b s o" data-act="recNew">Gerar novo código de recuperação</button></div>`
+    : '<p class="mut" style="margin-bottom:8px">Sem PIN: os dados ficam sem criptografia e qualquer pessoa com o celular desbloqueado abre o app.</p><button class="b s" data-act="pinCreate">Definir PIN</button>'}
+    ${lockCfg() ? '<p class="mut" style="margin-top:8px">Os dados são criptografados com o seu PIN. Se esquecer o PIN, use o código de recuperação na tela do PIN. Sem o PIN, sem o código e sem backup, não há como recuperá-los.</p>' : ''}</div>
+    <div class="card"><h2>Privacidade e dados (LGPD)</h2>
+    <p class="mut" style="margin-bottom:8px">Os dados dos pacientes ficam só neste aparelho. ${supHtml()}</p>
+    <div class="row"><button class="b s o" data-act="showTerms">Termos e privacidade</button><button class="b s" data-act="export">⬇ Baixar cópia dos dados</button><button class="b s r" data-act="eraseAll">Apagar todos os dados</button></div></div>
     <div class="card"><h2>Aplicativo</h2><div class="row sp"><span>Versão <b>${APP_VERSION}</b></span>
     <button class="b s o" data-act="checkUpdate">Verificar atualização</button></div></div>
-    <div class="card"><h2>Backup</h2><p class="mut" style="margin-bottom:8px">Os dados ficam só neste aparelho. Faça backup com frequência.</p>
+    <div class="card"><h2>Backup</h2><p class="mut" style="margin-bottom:8px">Os dados ficam só neste aparelho. Faça backup com frequência. O arquivo é criptografado.</p>
     <div class="row"><button class="b s" data-act="export">⬇ Exportar</button><label class="b s o" style="margin:0">⬆ Importar<input type="file" accept=".json" data-act="import" hidden></label></div></div>`;
 }
 function editType(id) {
@@ -320,7 +365,7 @@ const ACT = {
   newPatient: () => editPatient(),
   patient: el => patientCard(el.dataset.id),
   editPatient: el => editPatient(el.dataset.id),
-  delPatient: el => { if (confirm('Excluir paciente e todas as suas consultas?')) { const id = el.dataset.id; S.patients = S.patients.filter(p => p.id !== id); S.appts = S.appts.filter(a => a.patientId !== id); save(); dlg.close(); render(); } },
+  delPatient: el => { if (confirm('Excluir o paciente, suas consultas e anotações? Os lançamentos do caixa são mantidos, sem o nome. Não dá para desfazer.')) { const id = el.dataset.id; const ids = S.appts.filter(a => a.patientId === id).map(a => a.id); S.cash.forEach(c => { if (ids.includes(c.apptId)) { const k = c.desc.lastIndexOf(' — '); c.desc = (k >= 0 ? c.desc.slice(0, k) : c.desc) + ' — paciente excluído'; } }); S.patients = S.patients.filter(p => p.id !== id); S.appts = S.appts.filter(a => a.patientId !== id); save(); dlg.close(); render(); } },
   apptFor: el => newAppt({ patientId: el.dataset.id }),
   addNote: el => { const v = $('#newNote').value.trim(); if (!v) return; (patient(el.dataset.id).history ||= []).unshift({ date: today(), text: v }); save(); patientCard(el.dataset.id); },
   cashFrom: el => { cashFrom = el.value; render(); }, cashTo: el => { cashTo = el.value; render(); },
@@ -332,40 +377,243 @@ const ACT = {
   delType: el => { if (S.appts.some(a => a.typeId === el.dataset.id)) return toast('Há consultas usando este tipo'); S.types = S.types.filter(t => t.id !== el.dataset.id); save(); dlg.close(); render(); },
   lockNow: () => showLock('enter'),
   lockMin: el => { const c = lockCfg(); c.min = +el.value; localStorage.setItem(LOCK_KEY, JSON.stringify(c)); toast('Salvo'); },
-  pinCreate: () => pinForm(false, true, 'Definir PIN', d => setPin(d.pin, 1)),
+  pinCreate: () => pinForm(false, true, 'Definir PIN', async d => { const code = await setPin(d.pin, 1); showRecoveryCode(code); }),
   pinChange: () => pinForm(true, true, 'Alterar PIN', d => setPin(d.pin, lockCfg().min)),
-  pinRemove: () => pinForm(true, false, 'Remover PIN', () => localStorage.removeItem(LOCK_KEY)),
+  recNew: () => pinForm(true, false, 'Gerar novo código de recuperação', async () => { const code = newRecCode(), c = lockCfg(); c.rec = await wrapDek(code, DR); localStorage.setItem(LOCK_KEY, JSON.stringify(c)); showRecoveryCode(code); }),
+  pinRemove: () => pinForm(true, false, 'Remover PIN', () => clearPin()),
   checkUpdate: () => checkUpdate(true),
   applyUpdate: () => applyUpdate(),
-  export: () => { const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([JSON.stringify(S)], { type: 'application/json' })); a.download = `backup-agenda-${today()}.json`; a.click(); },
-  import: el => { const f = el.files[0]; if (!f) return; f.text().then(t => { try { const d = JSON.parse(t); if (!d.patients || !d.appts) throw 0; if (confirm('Substituir TODOS os dados atuais pelo backup?')) { S = { ...structuredClone(DEF), ...d }; save(); render(); toast('Backup restaurado'); } } catch { toast('Arquivo inválido'); } }); }
+  export: () => exportBackup(),
+  import: el => importBackup(el),
+  showTerms: () => modal('Termos de uso e privacidade', `<div class="termsbox" style="max-height:none;border:0;padding:0">${termsHtml()}</div>`, null),
+  eraseAll: () => modal('Apagar todos os dados', `<p>Isto apaga <b>definitivamente</b> pacientes, agenda, caixa, ajustes e PIN deste aparelho, e desconecta seu acesso. Não dá para desfazer. Se precisar dos dados, <b>exporte um backup antes</b>.</p><label>Digite APAGAR para confirmar</label><input name="c" autocomplete="off">`, d => { if ((d.c || '').trim().toUpperCase() !== 'APAGAR') { toast('Digite APAGAR para confirmar'); return false; } localStorage.clear(); location.reload(); return false; }, 'Apagar tudo'),
+  patientData: el => exportPatient(el.dataset.id)
 };
 document.addEventListener('click', e => { const el = e.target.closest('[data-act]'); if (!el || el.matches('input,textarea,select')) return; ACT[el.dataset.act]?.(el); });
 document.addEventListener('change', e => { const el = e.target.closest('[data-act]'); if (el && el.matches('input,textarea,select') && el.dataset.act !== 'search' && el.dataset.act !== 'cfg') ACT[el.dataset.act]?.(el); });
 document.addEventListener('input', e => { const el = e.target.closest('[data-act]'); if (el && (el.dataset.act === 'search' || el.dataset.act === 'cfg')) ACT[el.dataset.act](el); });
 
+/* ===== Backup protegido e dados do paciente (LGPD) ===== */
+function download(name, text, mime) {
+  const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([text], { type: mime })); a.download = name; a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+}
+// O backup sempre sai cifrado: com a chave do PIN (se houver) ou com uma senha criada na hora.
+async function exportBackup() {
+  const c = lockCfg();
+  if (c?.enc && DK) { // backup abre com o PIN ou com o código de recuperação
+    await saveChain.catch(() => {});
+    download(`backup-agenda-${today()}.json`, JSON.stringify({ app: 'agenda-clinica', v: 3, kek: c.kek, rec: c.rec, ...await encText(DK, JSON.stringify(S)) }), 'application/json');
+    return toast('Backup protegido pelo seu PIN');
+  }
+  modal('Proteger o backup', `<p class="mut">O backup é criptografado. Crie uma senha para ele e guarde-a: sem a senha o arquivo não abre, e não há como recuperá-la.</p>
+    <label>Senha do backup (mín. 6 caracteres)</label><input name="p" type="password" autocomplete="new-password" required>
+    <label>Repita a senha</label><input name="p2" type="password" autocomplete="new-password" required>`, d => {
+    if (d.p.length < 6) { toast('A senha deve ter pelo menos 6 caracteres'); return false; }
+    if (d.p !== d.p2) { toast('As senhas não são iguais'); return false; }
+    (async () => {
+      const salt = newSalt();
+      download(`backup-agenda-${today()}.json`, JSON.stringify({ app: 'agenda-clinica', v: 2, salt, iter: KDF_ITER, ...await encText(await deriveKey(d.p, salt, KDF_ITER), JSON.stringify(S)) }), 'application/json');
+      dlg.close(); toast('Backup criptografado salvo');
+    })();
+    return false;
+  }, 'Exportar');
+}
+async function importBackup(el) {
+  const f = el.files[0]; el.value = ''; if (!f) return;
+  let d; try { d = JSON.parse(await f.text()); } catch { return toast('Arquivo inválido'); }
+  if (d && d.app === 'agenda-clinica' && d.ct) {
+    const v3 = d.v === 3, bad = typeof d.iv !== 'string' || typeof d.ct !== 'string' || (v3 ? !okWrap(d.kek) : !okWrap({ ...d, iv: 'x', ct: 'x' }) || typeof d.salt !== 'string');
+    if (bad) return toast('Arquivo inválido');
+    modal('Backup protegido', `<label>${v3 ? 'PIN ou código de recuperação usado no backup' : 'Senha do backup'}</label><input name="p" type="text" autocomplete="off" autocapitalize="off" required style="-webkit-text-security:disc">`, x => {
+      (async () => {
+        let data;
+        try {
+          let key;
+          if (v3) { let raw; try { raw = await unwrapDek(x.p, d.kek); } catch { if (!okWrap(d.rec)) throw 0; raw = await unwrapDek(normRec(x.p), d.rec); } key = await dekKey(raw); }
+          else key = await deriveKey(x.p, d.salt, d.iter);
+          data = JSON.parse(await decText(key, d));
+        } catch { return toast('Senha incorreta ou arquivo danificado'); }
+        dlg.close(); applyImport(data);
+      })();
+      return false;
+    }, 'Abrir');
+  } else applyImport(d); // backup antigo, sem proteção
+}
+
+function applyImport(raw) {
+  let clean; try { clean = cleanData(raw); } catch { return toast('Arquivo inválido'); }
+  if (!confirm(`Substituir TODOS os dados atuais pelo backup? (${clean.patients.length} paciente(s), ${clean.appts.length} consulta(s))`)) return;
+  S = clean; save(); render(); toast('Backup restaurado');
+}
+// Só entra o que tem o formato esperado: ids, datas, horários e status são conferidos
+// (esses campos vão para atributos HTML) e o texto é limitado em tamanho.
+const reId = /^[\w-]{1,40}$/, reDate = /^\d{4}-\d{2}-\d{2}$/, reTime = /^\d{2}:\d{2}$/;
+const tx = (v, n = 300) => typeof v === 'string' ? v.slice(0, n) : '';
+const num = (v, def = 0) => Number.isFinite(+v) && v !== null && v !== '' ? +v : def;
+function cleanData(d) {
+  if (!d || typeof d !== 'object' || !Array.isArray(d.patients) || !Array.isArray(d.appts)) throw new Error('formato');
+  const arr = v => Array.isArray(v) ? v.filter(x => x && typeof x === 'object') : [];
+  const st = d.settings && typeof d.settings === 'object' ? d.settings : {};
+  const out = structuredClone(DEF);
+  out.settings = { clinica: tx(st.clinica, 100) || DEF.settings.clinica, slot: Math.max(5, num(st.slot, 30)), inicio: reTime.test(st.inicio) ? st.inicio : DEF.settings.inicio,
+    fim: reTime.test(st.fim) ? st.fim : DEF.settings.fim, msgConfirma: tx(st.msgConfirma, 1500) || DEF.settings.msgConfirma };
+  const types = arr(d.types).filter(t => reId.test(t.id)).map(t => ({ id: t.id, nome: tx(t.nome, 80), duracao: Math.max(5, num(t.duracao, 30)), preco: Math.max(0, num(t.preco)), retornoDias: Math.max(0, num(t.retornoDias)) }));
+  if (types.length) out.types = types;
+  out.patients = arr(d.patients).filter(p => reId.test(p.id)).map(p => ({ id: p.id, nome: tx(p.nome, 120), telefone: tx(p.telefone, 30), nasc: reDate.test(p.nasc) ? p.nasc : '',
+    cpf: tx(p.cpf, 20), convenio: tx(p.convenio, 80), endereco: tx(p.endereco, 200), obs: tx(p.obs, 1000),
+    history: arr(p.history).filter(h => reDate.test(h.date)).map(h => ({ date: h.date, text: tx(h.text, 5000) })) }));
+  out.appts = arr(d.appts).filter(a => reId.test(a.id) && reId.test(a.patientId) && reId.test(a.typeId) && reDate.test(a.date) && reTime.test(a.time)).map(a => ({
+    id: a.id, patientId: a.patientId, typeId: a.typeId, date: a.date, time: a.time, kind: Object.hasOwn(KIND, a.kind) ? a.kind : 'consulta', status: Object.hasOwn(STATUS, a.status) ? a.status : 'agendada',
+    price: Math.max(0, num(a.price)), paid: !!a.paid, notes: tx(a.notes, 300), ...(typeof a.confirmSentAt === 'string' ? { confirmSentAt: a.confirmSentAt.slice(0, 40) } : {}) }));
+  out.cash = arr(d.cash).filter(c => reId.test(c.id) && reDate.test(c.date)).map(c => ({ id: c.id, date: c.date, desc: tx(c.desc, 200), amount: Math.max(0, num(c.amount)),
+    kind: c.kind === 'out' ? 'out' : 'in', method: tx(c.method, 40), ...(reId.test(c.apptId) ? { apptId: c.apptId } : {}) }));
+  return out;
+}
+// Cópia dos dados de UM paciente em texto legível (direito de acesso/portabilidade do titular)
+function exportPatient(id) {
+  const p = patient(id); if (!p) return;
+  const ap = S.appts.filter(a => a.patientId === id).sort((a, b) => (a.date + a.time).localeCompare(b.date + b.time));
+  const ids = ap.map(a => a.id), pay = S.cash.filter(c => ids.includes(c.apptId));
+  const lines = [`DADOS DO PACIENTE — ${S.settings.clinica}`, `Gerado em ${fmtD(today())}`, '',
+    `Nome: ${p.nome}`, `Telefone: ${p.telefone || ''}`, `Nascimento: ${fmtD(p.nasc)}`, `CPF: ${p.cpf || ''}`, `Convênio: ${p.convenio || ''}`, `Endereço: ${p.endereco || ''}`, `Observações/alergias: ${p.obs || ''}`, '',
+    'ANOTAÇÕES', ...((p.history || []).map(h => `- ${fmtD(h.date)}: ${h.text}`)), '', 'CONSULTAS',
+    ...ap.map(a => `- ${fmtD(a.date)} ${a.time} · ${type(a.typeId)?.nome || ''} · ${STATUS[a.status]}${a.notes ? ' · ' + a.notes : ''}`), '', 'PAGAMENTOS',
+    ...pay.map(c => `- ${fmtD(c.date)} · ${brl(c.amount)} · ${c.method || ''}`)];
+  download(`dados-paciente-${p.nome.split(' ')[0].toLowerCase().replace(/[^a-z0-9]/g, '') || 'paciente'}.txt`, lines.join('\r\n'), 'text/plain;charset=utf-8');
+  toast('Arquivo gerado. Entregue ao paciente por canal seguro.');
+}
+
+/* ===== Termos de uso e aviso de privacidade ===== */
+const TERMS_V = '1.0', TERMS_KEY = 'agendaClinica.terms';
+// Dados do fornecedor do app (aparecem nos termos se preenchidos). Ex.: { nome: 'Razão social', doc: 'CNPJ 00.000.000/0001-00' }
+const LEGAL = { nome: '', doc: '' };
+const termsOk = () => { try { return JSON.parse(localStorage.getItem(TERMS_KEY))?.v === TERMS_V; } catch { return false; } };
+function termsHtml() {
+  const forn = LEGAL.nome ? `${esc(LEGAL.nome)}${LEGAL.doc ? ' (' + esc(LEGAL.doc) + ')' : ''}` : 'O fornecedor do aplicativo';
+  const acc = (() => { try { const t = JSON.parse(localStorage.getItem(TERMS_KEY)); return t ? `<p class="mut">Aceito na versão ${esc(t.v)} em ${esc(new Date(t.at).toLocaleString('pt-BR'))}.</p>` : ''; } catch { return ''; } })();
+  return `<p class="mut">Versão ${TERMS_V}</p>
+  <h3>1. O que é</h3><p>A Agenda Clínica é uma ferramenta de agenda, cadastro de pacientes e caixa simples para consultórios. Não emite nota fiscal e não substitui sistemas que a lei ou seu conselho profissional exijam.</p>
+  <h3>2. Quem é responsável pelos dados dos pacientes</h3><p>A clínica ou o profissional que usa o app é o <b>controlador</b> dos dados dos pacientes que cadastra: decide a finalidade, a base legal (em regra, tutela da saúde e execução do atendimento) e responde por informar os pacientes e atender os pedidos deles. ${forn} fornece a ferramenta e <b>não acessa</b> os dados dos pacientes.</p>
+  <h3>3. Quais dados e onde ficam</h3><ul>
+  <li><b>Dados dos pacientes</b> (nome, telefone, CPF, nascimento, endereço, convênio, alergias, anotações, consultas e caixa) ficam <b>somente neste aparelho</b>. Não são enviados a nenhum servidor.</li>
+  <li>Com PIN, esses dados são <b>criptografados</b> (AES-256) neste aparelho. Sem PIN, ficam sem criptografia.</li>
+  <li><b>Acesso ao app</b>: o servidor guarda apenas seu e-mail, a senha em formato protegido (hash), a validade do acesso e a sessão. O endereço IP é guardado por até 24 horas só para limitar tentativas abusivas.</li>
+  <li>O app é hospedado no GitHub Pages, que pode registrar dados técnicos de acesso (como o IP) conforme a política dele.</li></ul>
+  <h3>4. WhatsApp</h3><p>Ao tocar em enviar confirmação, o app abre o WhatsApp com a mensagem pronta (nome, dia e hora). O envio passa a seguir as regras do WhatsApp. Envie somente a pacientes que tenham relação com a clínica e use o mínimo de informação necessário.</p>
+  <h3>5. Suas responsabilidades</h3><ul><li>Use um aparelho seu, com bloqueio de tela, e defina um PIN.</li><li>Guarde o código de recuperação do PIN em lugar seguro, fora do celular. Ele é mostrado uma vez. Sem o PIN, sem o código e sem backup, ninguém consegue recuperar os dados (nem o fornecedor).</li><li>Faça backup com frequência: se o aparelho for perdido ou estragar, é o backup que salva seus dados.</li><li>Mantenha o sigilo profissional e cadastre só os dados necessários.</li><li>Não compartilhe sua senha de acesso.</li></ul>
+  <h3>6. Direitos dos titulares</h3><p>Os pacientes podem pedir à clínica acesso, correção e exclusão dos seus dados. No app: em Pacientes, abra o paciente e use <i>Baixar dados do paciente</i> ou <i>Excluir</i>; em Ajustes, <i>Privacidade e dados</i> permite baixar um backup e apagar tudo. Ao excluir, respeite os prazos legais de guarda (por exemplo, de prontuários e documentos fiscais).</p>
+  <h3>7. Incidentes</h3><p>Em caso de perda, roubo do aparelho ou acesso indevido, avise o suporte e avalie, como controlador, a comunicação aos pacientes e à ANPD (LGPD, art. 48).</p>
+  <h3>8. Acesso e cobrança</h3><p>O uso depende de e-mail liberado e com acesso vigente. O app confirma isso periodicamente pela internet; sem conexão, continua funcionando por até 30 dias desde a última confirmação.</p>
+  <h3>9. Contato e mudanças</h3><p>${supHtml()}</p><p>Se estes termos mudarem, o app pedirá novo aceite.</p>${acc}`;
+}
+function showTerms(done) {
+  const L = $('#lock'); L.hidden = false;
+  L.innerHTML = `<div class="lockbox wide"><img src="icon-192.png" width="64" height="64" alt=""><h2>Termos de uso e privacidade</h2>
+    <div class="termsbox">${termsHtml()}</div>
+    <label class="ck" style="text-align:left"><input type="checkbox" id="tck"> Li e concordo com os Termos de Uso e o Aviso de Privacidade</label>
+    <button class="b" style="width:100%;margin-top:10px" id="tgo" disabled>Continuar</button></div>`;
+  $('#tck').onchange = e => $('#tgo').disabled = !e.target.checked;
+  $('#tgo').onclick = () => { localStorage.setItem(TERMS_KEY, JSON.stringify({ v: TERMS_V, at: new Date().toISOString() })); L.hidden = true; L.innerHTML = ''; done(); };
+}
+
 /* ===== Bloqueio por PIN ===== */
-const LOCK_KEY = 'agendaClinica.lock', LOCK_SKIP = 'agendaClinica.lockSkip', LOCK_FAIL = 'agendaClinica.lockFail';
-const lockCfg = () => { try { return JSON.parse(localStorage.getItem(LOCK_KEY)); } catch { return null; } };
+function showRecoveryCode(code, then) {
+  if (dlg.open) dlg.close();
+  const L = $('#lock'); L.hidden = false;
+  L.innerHTML = `<div class="lockbox wide"><img src="icon-192.png" width="64" height="64" alt=""><h2>Guarde seu código de recuperação</h2>
+    <p class="mut" style="margin-top:6px">Se esquecer o PIN, este código é a <b>única</b> forma de abrir seus dados. Ele aparece <b>só agora</b>. Guarde em lugar seguro, fora deste celular (gerenciador de senhas ou papel).</p>
+    <div class="reccode">${fmtRec(code)}</div>
+    <div class="row" style="justify-content:center"><button class="b s o" id="rcopy">Copiar</button><button class="b s o" id="rsave">Baixar .txt</button></div>
+    <label class="ck" style="text-align:left;margin-top:10px"><input type="checkbox" id="rck"> Guardei o código em local seguro</label>
+    <button class="b" style="width:100%;margin-top:10px" id="rgo" disabled>Continuar</button></div>`;
+  $('#rcopy').onclick = () => navigator.clipboard?.writeText(fmtRec(code)).then(() => toast('Código copiado'), () => toast('Não foi possível copiar'));
+  $('#rsave').onclick = () => download('codigo-recuperacao-agenda.txt', `Agenda Clínica - código de recuperação do PIN\r\n\r\n${fmtRec(code)}\r\n\r\nGuarde em lugar seguro e apague este arquivo do celular/computador depois. Quem tiver o código e o arquivo de dados consegue abrir os dados.\r\n`, 'text/plain;charset=utf-8');
+  $('#rck').onchange = e => $('#rgo').disabled = !e.target.checked;
+  $('#rgo').onclick = () => { L.hidden = true; L.innerHTML = ''; then?.(); };
+}
+function showForgot() {
+  const L = $('#lock'), hasRec = !!lockCfg()?.rec;
+  L.innerHTML = `<div class="lockbox"><img src="icon-192.png" width="72" height="72" alt=""><h2>Esqueci o PIN</h2>
+    ${hasRec ? `<p class="mut">Digite o código de recuperação que você guardou e crie um novo PIN. Seus dados são mantidos.</p>
+    <form id="rf"><input name="code" autocomplete="off" autocapitalize="characters" placeholder="Código de recuperação" required style="font-size:1rem;letter-spacing:.05em">
+    <input name="pin" type="password" inputmode="numeric" maxlength="8" autocomplete="off" placeholder="Novo PIN (4 a 8 números)" required style="margin-top:8px;font-size:1rem;letter-spacing:0">
+    <input name="pin2" type="password" inputmode="numeric" maxlength="8" autocomplete="off" placeholder="Repita o novo PIN" required style="margin-top:8px;font-size:1rem;letter-spacing:0">
+    <p id="lmsg" class="out" style="min-height:1.3em;margin:6px 0"></p><button class="b" style="width:100%">Redefinir PIN</button></form>`
+    : '<p class="mut">Este aparelho não tem código de recuperação. Sem ele, só é possível apagar os dados e começar de novo (restaurando um backup, se tiver).</p>'}
+    <button class="b o s" style="margin-top:12px" id="rback">Voltar</button>
+    <p style="margin-top:14px"><button class="b r s" id="rwipe">Não tenho o código: apagar tudo</button></p></div>`;
+  $('#rback').onclick = () => showLock('enter');
+  $('#rwipe').onclick = () => { if (confirm('Isto APAGA todos os dados deste aparelho (pacientes, agenda e caixa) e não dá para desfazer. Só faça se tiver um backup para restaurar. Apagar tudo?')) { localStorage.clear(); location.reload(); } };
+  const f = $('#rf'); if (!f) return;
+  f.onsubmit = async e => {
+    e.preventDefault(); const msg = t => $('#lmsg').textContent = t;
+    if (!validPin(f.pin.value)) return msg('Use de 4 a 8 números');
+    if (f.pin.value !== f.pin2.value) return msg('Os PINs não são iguais');
+    if (normRec(f.code.value).length !== 20) return msg('Código inválido: são 20 letras e números');
+    msg('Verificando…');
+    if (!await recoverWith(f.code.value, f.pin.value)) return msg('Código de recuperação incorreto');
+    L.hidden = true; L.innerHTML = ''; render(); toast('PIN redefinido. Seus dados foram mantidos.');
+  };
+}
+// Formato antigo (v1.4.1): o PIN era conferido por um hash simples e os dados ficavam sem cifra.
 async function hashPin(pin, salt) {
   const b = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(salt + pin));
   return [...new Uint8Array(b)].map(x => x.toString(16).padStart(2, '0')).join('');
 }
+let pendingRec = null; // código de recuperação gerado na migração, ainda não mostrado
+// Cria o PIN (gera a chave dos dados e o código de recuperação, que é devolvido) ou troca o PIN
+// (só reembrulha a chave; devolve null). O PIN não é guardado: quem confere é a decifragem (AES-GCM).
 async function setPin(pin, min) {
-  const salt = uid() + uid();
-  localStorage.setItem(LOCK_KEY, JSON.stringify({ salt, hash: await hashPin(pin, salt), min }));
-  localStorage.removeItem(LOCK_FAIL);
+  const c = lockCfg();
+  if (c?.enc && !DR) throw new Error('bloqueado');
+  let raw = DR, code = null, rec = c?.rec || null;
+  if (!raw) { raw = crypto.getRandomValues(new Uint8Array(32)); code = newRecCode(); rec = await wrapDek(code, raw); }
+  const kek = await wrapDek(pin, raw), key = await dekKey(raw), txt = JSON.stringify(S);
+  await enqueue(async () => {
+    localStorage.setItem(ENC_KEY, JSON.stringify(await encText(key, txt)));
+    localStorage.setItem(LOCK_KEY, JSON.stringify({ v: 2, enc: 1, min, kek, rec }));
+    localStorage.removeItem(KEY);
+  });
+  DR = raw; DK = key; localStorage.removeItem(LOCK_FAIL);
+  return code;
 }
-async function checkPin(pin) { const c = lockCfg(); return !!c && await hashPin(pin, c.salt) === c.hash; }
+// Remove o PIN: volta a guardar os dados sem cifra (o usuário já confirmou o PIN atual).
+async function clearPin() {
+  await enqueue(async () => { localStorage.setItem(KEY, JSON.stringify(S)); localStorage.removeItem(ENC_KEY); localStorage.removeItem(LOCK_KEY); });
+  DK = DR = null;
+}
+async function loadEnc(raw) {
+  const key = await dekKey(raw);
+  S = normalize(JSON.parse(await decText(key, JSON.parse(localStorage.getItem(ENC_KEY)))));
+  DR = raw; DK = key; localStorage.removeItem(KEY);
+}
+// Tenta abrir os dados com o PIN. Se der certo, S e DK ficam na memória.
+async function openWith(pin) {
+  await saveChain.catch(() => {});
+  const c = lockCfg(); if (!c) return false;
+  if (c.hash) { // migração automática do formato antigo (gera também o código de recuperação)
+    if (await hashPin(pin, c.salt) !== c.hash) return false;
+    S = load(); pendingRec = await setPin(pin, c.min); return true;
+  }
+  try { await loadEnc(await unwrapDek(pin, c.kek)); return true; } catch { return false; } // falha não mexe no que já está aberto
+}
+// Esqueci o PIN: abre com o código de recuperação e já define o novo PIN.
+async function recoverWith(code, newPin) {
+  const c = lockCfg(); if (!c?.rec) return false;
+  try { await loadEnc(await unwrapDek(normRec(code), c.rec)); } catch { return false; }
+  await setPin(newPin, c.min); return true;
+}
 const validPin = p => /^\d{4,8}$/.test(p);
 
 function showLock(mode) {
   if (dlg.open) dlg.close();
   const L = $('#lock'), create = mode === 'create';
   L.hidden = false;
+  if (!create && lockCfg()?.enc) { DK = DR = null; S = structuredClone(DEF); render(); } // trancado: tira os dados da memória e da tela
   L.innerHTML = `<div class="lockbox"><img src="icon-192.png" width="72" height="72" alt="">
-    <h2>${create ? 'Crie um PIN de acesso' : esc(S.settings.clinica)}</h2>
-    <p class="mut">${create ? 'De 4 a 8 números. Protege os dados dos pacientes neste aparelho.' : 'Digite seu PIN para entrar'}</p>
+    <h2>${create ? 'Crie um PIN de acesso' : 'Agenda Clínica'}</h2>
+    <p class="mut">${create ? 'De 4 a 8 números (use 6 ou mais). O PIN protege e criptografa os dados dos pacientes neste aparelho. Você receberá um código de recuperação para o caso de esquecer o PIN. Sem PIN, os dados ficam sem criptografia.' : 'Digite seu PIN para entrar'}</p>
     <form id="lf"><input name="pin" type="password" inputmode="numeric" autocomplete="off" maxlength="8" placeholder="PIN" required>
     ${create ? '<input name="pin2" type="password" inputmode="numeric" autocomplete="off" maxlength="8" placeholder="Repita o PIN" required style="margin-top:8px">' : ''}
     <p id="lmsg" class="out" style="min-height:1.3em;margin:6px 0"></p>
@@ -380,19 +628,22 @@ function showLock(mode) {
     if (create) {
       if (!validPin(pin)) return msg('Use de 4 a 8 números');
       if (pin !== f.pin2.value) return msg('Os PINs não são iguais');
-      await setPin(pin, 1); L.hidden = true; render(); toast('PIN criado'); return;
+      const code = await setPin(pin, 1); render(); showRecoveryCode(code, () => toast('PIN criado')); return;
     }
     const fail = JSON.parse(localStorage.getItem(LOCK_FAIL) || '{"n":0,"until":0}');
     if (Date.now() < fail.until) return msg(`Muitas tentativas. Aguarde ${Math.ceil((fail.until - Date.now()) / 1000)}s`);
-    if (await checkPin(pin)) { localStorage.removeItem(LOCK_FAIL); L.hidden = true; L.innerHTML = ''; render(); return; }
+    $('#lmsg').textContent = 'Verificando…';
+    if (await openWith(pin)) {
+      localStorage.removeItem(LOCK_FAIL); render();
+      if (pendingRec) { const code = pendingRec; pendingRec = null; return showRecoveryCode(code, () => toast('Seus dados agora são criptografados')); }
+      L.hidden = true; L.innerHTML = ''; return;
+    }
     fail.n++; if (fail.n % 5 === 0) fail.until = Date.now() + 30000;
     localStorage.setItem(LOCK_FAIL, JSON.stringify(fail)); f.pin.value = '';
     msg(fail.until > Date.now() ? 'Muitas tentativas. Aguarde 30s' : 'PIN incorreto');
   };
   $('#lskip')?.addEventListener('click', () => { localStorage.setItem(LOCK_SKIP, '1'); L.hidden = true; L.innerHTML = ''; });
-  $('#lforgot')?.addEventListener('click', () => {
-    if (confirm('O PIN não pode ser recuperado. Para entrar de novo é preciso APAGAR todos os dados deste aparelho (pacientes, agenda e caixa). Só faça isso se tiver um backup para restaurar. Apagar tudo?')) { localStorage.clear(); location.reload(); }
-  });
+  $('#lforgot')?.addEventListener('click', showForgot);
 }
 let hiddenAt = 0;
 document.addEventListener('visibilitychange', () => {
@@ -404,7 +655,7 @@ function pinForm(withOld, withNew, title, then) {
   modal(title, `${withOld ? '<label>PIN atual</label><input name="old" type="password" inputmode="numeric" maxlength="8" required>' : ''}
     ${withNew ? '<label>Novo PIN (4 a 8 números)</label><input name="pin" type="password" inputmode="numeric" maxlength="8" required><label>Repita o novo PIN</label><input name="pin2" type="password" inputmode="numeric" maxlength="8" required>' : ''}`, d => {
     (async () => {
-      if (withOld && !await checkPin(d.old)) return toast('PIN atual incorreto');
+      if (withOld && !await openWith(d.old)) return toast('PIN atual incorreto');
       if (withNew && !validPin(d.pin)) return toast('Use de 4 a 8 números');
       if (withNew && d.pin !== d.pin2) return toast('Os PINs não são iguais');
       await then(d); dlg.close(); render();
@@ -527,5 +778,6 @@ document.addEventListener('visibilitychange', () => { if (!document.hidden) chec
 
 render();
 function boot() { if (lockCfg()) showLock('enter'); else if (!localStorage.getItem(LOCK_SKIP)) showLock('create'); }
-if (!getLic()) showLicense(boot); else { boot(); verifyLicense(); }
+const start = () => { if (!getLic()) showLicense(boot); else { boot(); verifyLicense(); } };
+if (!termsOk()) showTerms(start); else start();
 if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
