@@ -1,5 +1,5 @@
 'use strict';
-const APP_VERSION = '1.7.1'; // manter igual ao version.json
+const APP_VERSION = '1.7.2'; // manter igual ao version.json
 /* ===== Dados (localStorage) — cifrados com o PIN quando há PIN ===== */
 const KEY = 'agendaClinica.v1', ENC_KEY = 'agendaClinica.enc';
 const LOCK_KEY = 'agendaClinica.lock', LOCK_SKIP = 'agendaClinica.lockSkip', LOCK_FAIL = 'agendaClinica.lockFail';
@@ -36,8 +36,8 @@ const DEF = {
     msgConfirma: 'Olá, {nome}! Aqui é da {clinica}. Passando para confirmar seu atendimento de {tipo} {dia}, {data}, às {hora}. Pode confirmar sua presença? Responda SIM para confirmar ou avise se precisar remarcar. 😊',
     msgPos: 'Olá, {nome}! Aqui é da {clinica}. Já faz {dias} dias desde seu atendimento de {tipo}, em {data}. Como você está se sentindo? Os sintomas ainda persistem ou já sumiram? Se precisar, é só responder por aqui. 😊',
     msgSem: 'Olá, {nome}! Aqui é da {clinica}. Faz {dias} dias desde seu último atendimento, em {data}. Como você está? Está precisando de uma consulta ou de um retorno? Se quiser, verifico um horário para você. 😊',
-    msgAniv: 'Olá, {nome}! Aqui é da {clinica}. Hoje é um dia especial: feliz aniversário! Desejamos muita saúde e felicidade para você.',
-    msgEspera: 'Olá, {nome}! Aqui é da {clinica}. Abriu um horário {dia}, {data}, às {hora}. Você ainda tem interesse em ser atendido? Responda por aqui para confirmarmos.',
+    msgAniv: 'Olá, {nome}! Aqui é da {clinica}. Hoje é um dia especial: feliz aniversário! Desejamos muita saúde e felicidade para você. 🎂',
+    msgEspera: 'Olá, {nome}! Aqui é da {clinica}. Abriu um horário {dia}, {data}, às {hora}. Você ainda tem interesse em ser atendido? Responda por aqui para confirmarmos. 😊',
     backupDias: 7, lastBackup: ''
   },
   patients: [], types: [
@@ -94,9 +94,7 @@ function waLink(phone, text) {
   let n = String(phone || '').replace(/\D/g, '');
   if (!n) return null;
   if (n.length <= 11) n = '55' + n;
-  // O WhatsApp (celular e Web) corrompe emojis que chegam por link; por isso eles são removidos do texto enviado.
-  const limpo = String(text || '').replace(/[\p{Extended_Pictographic}\u200D\uFE0F]/gu, '').replace(/[ \t]+(?=\n|$)/g, '').replace(/ {2,}/g, ' ').trim();
-  return `https://wa.me/${n}?text=${encodeURIComponent(limpo)}`;
+  return `https://api.whatsapp.com/send?phone=${n}&text=${encodeURIComponent(text)}`;
 }
 function fillMsg(tpl, a, dias = '') {
   const p = patient(a.patientId), t = type(a.typeId);
